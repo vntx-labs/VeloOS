@@ -6,6 +6,13 @@
 
 #define KEY_SUPER     ((char)0x80)
 #define KEY_F1        ((char)0x81)
+#define KEY_F2        ((char)0x89)
+#define KEY_F3        ((char)0x8A)
+#define KEY_F4        ((char)0x8B)
+#define KEY_F5        ((char)0x8C)
+#define KEY_F6        ((char)0x8D)
+#define KEY_F7        ((char)0x8E)
+#define KEY_F8        ((char)0x8F)
 #define KEY_ESC       ((char)0x1B)
 
 // Navigations- & Pfeiltasten
@@ -16,11 +23,13 @@
 #define KEY_HOME      ((char)0x86)
 #define KEY_END       ((char)0x87)
 #define KEY_DELETE    ((char)0x88)
+#define KEY_SYSRQ     ((char)0x90)
 
 // Globale Standard-Shortcuts (ASCII 1 bis 26 für Ctrl+A .. Ctrl+Z)
 #define KEY_CTRL_A    ((char)0x01)
 #define KEY_CTRL_B    ((char)0x02)
 #define KEY_CTRL_C    ((char)0x03)
+#define KEY_CTRL_D    ((char)0x04)
 #define KEY_CTRL_F    ((char)0x06)
 #define KEY_CTRL_N    ((char)0x0E)
 #define KEY_CTRL_O    ((char)0x0F)

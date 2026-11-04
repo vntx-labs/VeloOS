@@ -2,9 +2,17 @@
 #include <stdint.h>
 #include "sched.h"
 #include "syscall.h"
+#include "gfx.h"
 #include "pmm_vmm.h"
 #include "font.h"
-#include "wm.h"
+#include "loader.h"
+
+int  load_and_run_app(const char *filename);
+void enable_user_paging(void);
+
+extern void klog(const char *s);
+extern void klog_hex(UINT64 val);
+extern void klog_dec(UINT64 val);
 
 #ifndef NULL
 #define NULL ((void*)0)
@@ -79,9 +87,6 @@ typedef struct __attribute__((packed)) {
     UINT64 ss;
 } ExceptionContext;
 
-/* =========================================================================
- * HARDWARE I/O & MSR FUNKTIONEN
- * ========================================================================= */
 static inline void outb(unsigned short port, unsigned char val) {
     __asm__ volatile("outb %0, %1" : : "a"(val), "Nd"(port));
 }
@@ -107,9 +112,6 @@ static void disable_legacy_pic(void) {
     outb(0xA1, 0xFF);
 }
 
-/* =========================================================================
- * PROZESS-SPEZIFISCHE ASYNCHRONE EVENT-QUEUE
- * ========================================================================= */
 void task_push_event(int task_id, int type, int x, int y, char key, int sx, int sy) {
     if (task_id < 0 || task_id >= MAX_TASKS) return;
     Task *t = &g_tasks[task_id];
@@ -137,12 +139,9 @@ int task_pop_event(int task_id, UserEvent *out_ev) {
     return 1;
 }
 
-/* =========================================================================
- * EXCEPTION HANDLER (DEMAND PAGING BEI PAGE FAULT #PF)
- * ========================================================================= */
 void kernel_exception_handler_c(ExceptionContext *ctx) {
+    UINT64 fault_cr2 = 0;
     if (ctx->vector == 14) {
-        UINT64 fault_cr2;
         __asm__ volatile("mov %%cr2, %0" : "=r"(fault_cr2));
         Task *cur = &g_tasks[g_current_task_idx];
 
@@ -152,6 +151,22 @@ void kernel_exception_handler_c(ExceptionContext *ctx) {
             }
         }
     }
+
+    klog("\n==================== [EXCEPTION CRASH DUMP] ====================\n");
+    klog("Task Name : "); klog(g_tasks[g_current_task_idx].name); klog("\n");
+    klog("Vector    : "); klog_dec(ctx->vector); klog(" (#PF Page Fault)\n");
+    klog("Error Code: "); klog_hex(ctx->error_code); klog("\n");
+    klog("RIP       : "); klog_hex(ctx->rip); klog("\n");
+    klog("RSP       : "); klog_hex(ctx->rsp); klog("\n");
+    klog("CS        : "); klog_hex(ctx->cs);
+    if (ctx->cs == 0x08) klog(" (KERNEL MODE - Ring 0)\n");
+    else if (ctx->cs == 0x23) klog(" (USER MODE - Ring 3)\n");
+    else klog("\n");
+
+    if (ctx->vector == 14) {
+        klog("CR2       : "); klog_hex(fault_cr2); klog(" (Fehlerhafte Adresse)\n");
+    }
+    klog("================================================================\n\n");
 
     task_exit();
 }
@@ -187,7 +202,15 @@ __attribute__((naked)) static void syscall_int80_isr(void) {
         "pushq %rsi; pushq %rdi; pushq %rbp; pushq %r8\n\t"
         "pushq %r9;  pushq %r10; pushq %r11; pushq %r12\n\t"
         "pushq %r13; pushq %r14; pushq %r15\n\t"
+
+        "movq %r10, %r8\n\t"
+        "movq %rdx, %rcx\n\t"
+        "movq %rsi, %rdx\n\t"
+        "movq %rdi, %rsi\n\t"
+        "movq %rax, %rdi\n\t"
+
         "call syscall_handler_c\n\t"
+
         "popq %r15; popq %r14; popq %r13; popq %r12\n\t"
         "popq %r11; popq %r10; popq %r9;  popq %r8\n\t"
         "popq %rbp; popq %rdi; popq %rsi; popq %rdx\n\t"
@@ -197,9 +220,6 @@ __attribute__((naked)) static void syscall_int80_isr(void) {
     );
 }
 
-/* =========================================================================
- * SCHEDULER: PREEMPTION & PML4 CONTEXT-SWITCH
- * ========================================================================= */
 UINT64 sched_schedule_c(UINT64 current_rsp) {
     if (!g_multitasking_active) {
         lapic_write(LAPIC_EOI, 0);
@@ -217,10 +237,11 @@ UINT64 sched_schedule_c(UINT64 current_rsp) {
         }
     }
 
-    int next = g_current_task_idx;
-    for (int i = 0; i < MAX_TASKS; i++) {
-        next = (next + 1) % MAX_TASKS;
-        if (g_tasks[next].state == TASK_READY || g_tasks[next].state == TASK_RUNNING) {
+    int next = 0;
+    for (int i = 1; i <= MAX_TASKS; i++) {
+        int cand = (g_current_task_idx + i) % MAX_TASKS;
+        if (cand != 0 && (g_tasks[cand].state == TASK_READY || g_tasks[cand].state == TASK_RUNNING)) {
+            next = cand;
             break;
         }
     }
@@ -233,9 +254,25 @@ UINT64 sched_schedule_c(UINT64 current_rsp) {
     g_tasks[g_current_task_idx].state = TASK_RUNNING;
     g_tss.rsp0 = (UINT64)(g_tasks[g_current_task_idx].stack_base + TASK_STACK_SIZE);
 
-    UINT64 target_cr3 = g_tasks[g_current_task_idx].cr3_pml4 ? 
+    UINT64 target_cr3 = g_tasks[g_current_task_idx].cr3_pml4 ?
                         (UINT64)(UINTN)g_tasks[g_current_task_idx].cr3_pml4 : g_kernel_cr3;
     __asm__ volatile("mov %0, %%cr3" : : "r"(target_cr3) : "memory");
+
+    if (g_tasks[g_current_task_idx].is_user) {
+        __asm__ volatile(
+            "movw $0x1B, %%ax\n\t"
+            "movw %%ax, %%ds\n\t"
+            "movw %%ax, %%es\n\t"
+            : : : "rax"
+        );
+    } else {
+        __asm__ volatile(
+            "movw $0x10, %%ax\n\t"
+            "movw %%ax, %%ds\n\t"
+            "movw %%ax, %%es\n\t"
+            : : : "rax"
+        );
+    }
 
     __asm__ volatile("fxrstor64 (%0)" : : "r"(&g_tasks[g_current_task_idx].fxsave_area[0]) : "memory");
 
@@ -330,6 +367,7 @@ int task_create(const char *name, TaskEntry entry) {
     Task *t = &g_tasks[slot];
     t->id = slot;
     t->is_user = 0;
+    t->tty_id = 1;
     t->cr3_pml4 = NULL;
     t->stack_base = g_task_kernel_stacks[slot];
     t->user_stack_base = NULL;
@@ -373,6 +411,8 @@ int task_create_user(const char *name, UINT64 entry_point, UINT64 *cr3_pml4, UIN
     Task *t = &g_tasks[slot];
     t->id = slot;
     t->is_user = 1;
+    t->tty_id = (g_current_task_idx >= 0 && g_current_task_idx < MAX_TASKS)
+                    ? g_tasks[g_current_task_idx].tty_id : 1;
     t->cr3_pml4 = cr3_pml4;
     t->heap_start = heap_start;
     t->heap_break = heap_start;
@@ -407,20 +447,18 @@ int task_create_user(const char *name, UINT64 entry_point, UINT64 *cr3_pml4, UIN
     t->sleep_ticks = 0;
     t->ticks_run = 0;
     g_total_tasks++;
+
+    // Alle aktiven Shared Libraries in den neuen Adressraum einbinden
+    loader_map_all_to_pml4(cr3_pml4);
+
     return slot;
 }
 
 static int app_basename_equal(const char *a, const char *b) {
     if (!a || !b) return 0;
-
-    const char *aa = a;
-    const char *bb = b;
-    for (const char *p = a; *p; p++) {
-        if (*p == '/' || *p == '\\') aa = p + 1;
-    }
-    for (const char *p = b; *p; p++) {
-        if (*p == '/' || *p == '\\') bb = p + 1;
-    }
+    const char *aa = a, *bb = b;
+    for (const char *p = a; *p; p++) if (*p == '/' || *p == '\\') aa = p + 1;
+    for (const char *p = b; *p; p++) if (*p == '/' || *p == '\\') bb = p + 1;
 
     while (*aa || *bb) {
         char ca = *aa, cb = *bb;
@@ -433,38 +471,94 @@ static int app_basename_equal(const char *a, const char *b) {
     return 1;
 }
 
-int task_spawn_app(const char *filename) {
-    if (!filename || !filename[0]) return -1;
+void gfx_restore_task_window(int task_id);
 
+int task_spawn_app_on_tty(const char *filename, int tty_id) {
+    if (!filename || !filename[0]) return -1;
+    if (tty_id < 1 || tty_id > 8) return -1;
+
+    int running = task_find_app_on_tty(filename, tty_id);
+    if (running >= 0) {
+        gfx_restore_task_window(running);
+        return running;
+    }
+
+    int task_id = load_and_run_app(filename);
+    if (task_id <= 0 || task_id >= MAX_TASKS) return -1;
+    g_tasks[task_id].tty_id = tty_id;
+    return task_id;
+}
+
+int task_find_app_on_tty(const char *filename, int tty_id) {
+    if (!filename || !filename[0] || tty_id < 1 || tty_id > 8) return -1;
     for (int i = 1; i < MAX_TASKS; i++) {
         if (g_tasks[i].state == TASK_UNUSED || g_tasks[i].state == TASK_DEAD) continue;
         if (!g_tasks[i].is_user) continue;
-        if (!app_basename_equal(g_tasks[i].name, filename)) continue;
-
-        if (g_app_win_ids[i] >= 0) {
-            Window *win = wm_get_window(g_app_win_ids[i]);
-            if (win && !win->is_closed) {
-                wm_focus_window(g_app_win_ids[i]);
-                wm_mark_all_dirty();
-                return i;
-            } else {
-                g_app_win_ids[i] = -1;
-            }
-        }
-        return i;
+        if (g_tasks[i].tty_id != tty_id) continue;
+        if (app_basename_equal(g_tasks[i].name, filename)) return i;
     }
+    return -1;
+}
 
-    return load_and_run_app(filename);
+void task_kill_user(int task_id) {
+    if (task_id <= 0 || task_id >= MAX_TASKS || task_id == g_current_task_idx) return;
+    Task *task = &g_tasks[task_id];
+    if (!task->is_user || task->state == TASK_UNUSED || task->state == TASK_DEAD) return;
+
+    if (g_app_win_ids[task_id] >= 0) {
+        gfx_close_surface_silent(g_app_win_ids[task_id]);
+        g_app_win_ids[task_id] = -1;
+    }
+    task->state = TASK_DEAD;
+    if (task->cr3_pml4) {
+        vmm_destroy_address_space(task->cr3_pml4);
+        task->cr3_pml4 = NULL;
+    }
+    if (g_total_tasks > 1) g_total_tasks--;
+}
+
+void task_kill_app_on_tty(const char *filename, int tty_id) {
+    if (!filename) return;
+    for (int i = 1; i < MAX_TASKS; i++) {
+        if (g_tasks[i].state == TASK_UNUSED || g_tasks[i].state == TASK_DEAD ||
+            !g_tasks[i].is_user || g_tasks[i].tty_id != tty_id ||
+            !app_basename_equal(g_tasks[i].name, filename)) continue;
+        task_kill_user(i);
+    }
+}
+
+void task_kill_tty_user_tasks(int tty_id) {
+    if (tty_id < 1 || tty_id > 8) return;
+    for (int i = 1; i < MAX_TASKS; i++) {
+        if (g_tasks[i].state == TASK_UNUSED || g_tasks[i].state == TASK_DEAD ||
+            !g_tasks[i].is_user || g_tasks[i].tty_id != tty_id) continue;
+        task_kill_user(i);
+    }
+}
+
+int task_spawn_app(const char *filename) {
+    int tty_id = task_get_tty_id(g_current_task_idx);
+    if (tty_id < 1 || tty_id > 8) tty_id = 1;
+    return task_spawn_app_on_tty(filename, tty_id);
+}
+
+int task_get_tty_id(int task_id) {
+    if (task_id < 0 || task_id >= MAX_TASKS) return 1;
+    int tty_id = g_tasks[task_id].tty_id;
+    return tty_id >= 1 && tty_id <= 8 ? tty_id : 1;
 }
 
 void task_yield(void) {
-    __asm__ volatile("sti; pause");
+    __asm__ volatile("int $0x40");
 }
 
 void task_sleep(UINT32 ticks) {
     if (ticks == 0) return;
     g_tasks[g_current_task_idx].sleep_ticks = ticks;
     g_tasks[g_current_task_idx].state = TASK_SLEEPING;
+
+    __asm__ volatile("int $0x40");
+
     while (g_tasks[g_current_task_idx].state == TASK_SLEEPING) {
         __asm__ volatile("sti; pause");
     }
@@ -474,11 +568,10 @@ void task_exit(void) {
     Task *cur = &g_tasks[g_current_task_idx];
     cur->state = TASK_DEAD;
 
-    if (g_current_task_idx >= 0 && g_current_task_idx < MAX_TASKS && g_app_win_ids[g_current_task_idx] >= 0) {
-        wm_close_window(g_app_win_ids[g_current_task_idx]);
+    if (g_current_task_idx >= 0 && g_current_task_idx < MAX_TASKS) {
         g_app_win_ids[g_current_task_idx] = -1;
     }
-    
+
     if (cur->cr3_pml4) {
         __asm__ volatile("mov %0, %%cr3" : : "r"(g_kernel_cr3) : "memory");
         vmm_destroy_address_space(cur->cr3_pml4);
@@ -486,14 +579,35 @@ void task_exit(void) {
     }
 
     if (g_total_tasks > 1) g_total_tasks--;
+
     while (1) {
-        __asm__ volatile("sti; pause");
+        __asm__ volatile("int $0x40");
     }
 }
 
 int task_get_current_id(void) { return g_current_task_idx; }
 int task_get_count(void) { return g_total_tasks; }
 Task* task_get_current(void) { return &g_tasks[g_current_task_idx]; }
+
+void sched_sysrq_dump_tasks(int sleeping_only) {
+    for (int i = 0; i < MAX_TASKS; i++) {
+        Task *task = &g_tasks[i];
+        if (task->state == TASK_UNUSED || task->state == TASK_DEAD) continue;
+        if (sleeping_only && task->state != TASK_SLEEPING) continue;
+
+        klog("  pid=");
+        klog_dec((UINT64)task->id);
+        klog(" tty=");
+        klog_dec((UINT64)task->tty_id);
+        klog(" state=");
+        klog_dec((UINT64)task->state);
+        klog(" ticks=");
+        klog_dec((UINT64)task->ticks_run);
+        klog(" name=");
+        klog(task->name);
+        klog("\n");
+    }
+}
 
 void sched_init(void) {
     __builtin_memset(g_tasks, 0, sizeof(g_tasks));
@@ -549,7 +663,7 @@ void sched_init(void) {
 
     lapic_write(LAPIC_SVR, 0x1FF);
     lapic_write(LAPIC_TIMER_DIV, 0x03);
-    
+
     lapic_write(LAPIC_LVT_TIMER, (1U << 16) | (1U << 17) | APIC_TIMER_VECTOR);
     lapic_write(LAPIC_TIMER_INITCNT, 0);
 }
@@ -557,9 +671,12 @@ void sched_init(void) {
 void sched_start(void) {
     enable_user_paging();
     g_multitasking_active = 1;
-    
+
     lapic_write(LAPIC_LVT_TIMER, (1U << 17) | APIC_TIMER_VECTOR);
     lapic_write(LAPIC_TIMER_INITCNT, 0x100000);
-    
-    __asm__ volatile("sti");
+
+    __asm__ volatile(
+        "sti\n\t"
+        "int $0x40\n\t"
+    );
 }

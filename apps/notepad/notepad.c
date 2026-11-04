@@ -327,21 +327,32 @@ static void render_notepad(velo_window_t win, int w, int h) {
 }
 
 int main(int argc, char **argv) {
-    (void)argc; (void)argv;
-
     char start_file[128];
     memset(start_file, 0, sizeof(start_file));
-    int bytes = velo_read_file("/VeloOS/System32/NOTEPAD_FILE.DAT", start_file, sizeof(start_file) - 1);
-    if (bytes > 0 && start_file[0]) {
-        start_file[bytes] = '\0';
-        velo_delete_file("/VeloOS/System32/NOTEPAD_FILE.DAT");
-        load_file(start_file);
+    if (argc > 1 && argv[1] && argv[1][0]) {
+        load_file(argv[1]);
     } else {
-        safe_strcpy(g_text, "Willkommen im Velo Editor!\nHier koennen Sie Notizen schreiben.\n", sizeof(g_text));
-        g_text_len = (int)strlen(g_text);
-        g_cursor = g_text_len;
-        safe_strcpy(g_current_path, "C:/Users/Desktop/Notiz.txt", sizeof(g_current_path));
-        safe_strcpy(g_file_title, "Notiz.txt", sizeof(g_file_title));
+        int bytes = velo_read_file("/tmp/notepad_file.dat", start_file, sizeof(start_file) - 1);
+        if (bytes <= 0) {
+            bytes = velo_read_file("/VeloOS/System32/NOTEPAD_FILE.DAT", start_file, sizeof(start_file) - 1);
+        }
+        if (bytes > 0 && start_file[0]) {
+            start_file[bytes] = '\0';
+            velo_delete_file("/tmp/notepad_file.dat");
+            velo_delete_file("/VeloOS/System32/NOTEPAD_FILE.DAT");
+            load_file(start_file);
+        } else {
+            safe_strcpy(g_text, "Willkommen im Velo Editor!\nHier koennen Sie Notizen schreiben.\n", sizeof(g_text));
+            g_text_len = (int)strlen(g_text);
+            g_cursor = g_text_len;
+            VeloSysInfo info;
+            if (velo_get_sysinfo(&info) == 0 && info.home_dir[0]) {
+                snprintf(g_current_path, sizeof(g_current_path), "%s/Desktop/Notiz.txt", info.home_dir);
+            } else {
+                safe_strcpy(g_current_path, "/home/admin/Desktop/Notiz.txt", sizeof(g_current_path));
+            }
+            safe_strcpy(g_file_title, "Notiz.txt", sizeof(g_file_title));
+        }
     }
 
     velo_window_t win = velo_window_create("Editor (Notepad)", g_win_w, g_win_h);
@@ -457,16 +468,16 @@ int main(int argc, char **argv) {
                         safe_strcpy(g_file_title, "Unbenannt", sizeof(g_file_title));
                         g_current_path[0] = '\0'; g_is_dirty = 0;
                     } else if (opt == 1) {
-                        velo_gfd_init(&g_gfd, GFD_MODE_OPEN, "C:/Users/Desktop");
+                        velo_gfd_init(&g_gfd, GFD_MODE_OPEN, NULL);
                         g_gfd_active = 2;
                     } else if (opt == 2) {
                         if (g_current_path[0]) save_file(g_current_path);
                         else {
-                            velo_gfd_init(&g_gfd, GFD_MODE_SAVE, "C:/Users/Desktop");
+                            velo_gfd_init(&g_gfd, GFD_MODE_SAVE, NULL);
                             g_gfd_active = 1;
                         }
                     } else if (opt == 3) {
-                        velo_gfd_init(&g_gfd, GFD_MODE_SAVE, "C:/Users/Desktop");
+                        velo_gfd_init(&g_gfd, GFD_MODE_SAVE, NULL);
                         g_gfd_active = 1;
                     } else if (opt >= 4) {
                         exit(0);

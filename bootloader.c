@@ -84,22 +84,38 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
         uefi_call_wrapper(BS->SetWatchdogTimer, 4, 0, 0, 0, NULL);
     }
 
-    // 1. GOP initialisieren (1024x768)
+    // 1. GOP initialisieren & maximale horizontale Breite ermitteln
     EFI_GRAPHICS_OUTPUT_PROTOCOL *gop = NULL;
     EFI_GUID gop_guid = EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID;
-    uefi_call_wrapper(BS->LocateProtocol, 3, &gop_guid, NULL, (VOID**)&gop);
+    
+    EFI_STATUS st = uefi_call_wrapper(BS->LocateProtocol, 3, &gop_guid, NULL, (VOID**)&gop);
+    if (EFI_ERROR(st)) {
+        Print(L"[!] FEHLER: GOP nicht gefunden!\n");
+        while(1);
+    }
 
     UINT32 best_mode = gop->Mode->Mode;
+    UINT32 max_width = 0;
+    UINT32 best_height = 0;
+
     for (UINT32 m = 0; m < gop->Mode->MaxMode; m++) {
         UINTN size_info = 0;
         EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info = NULL;
-        if (uefi_call_wrapper(gop->QueryMode, 4, gop, m, &size_info, &info) == EFI_SUCCESS && info) {
-            if (info->HorizontalResolution == 1024 && info->VerticalResolution == 768) {
+        
+        st = uefi_call_wrapper(gop->QueryMode, 4, gop, m, &size_info, &info);
+        if (st == EFI_SUCCESS && info && info->VerticalResolution > 0) {
+            UINT32 w = info->HorizontalResolution;
+            UINT32 h = info->VerticalResolution;
+
+            // Priorisiere immer die absolut größte horizontale Breite!
+            if (w > max_width || (w == max_width && h <= best_height)) {
+                max_width = w;
+                best_height = h;
                 best_mode = m;
-                break;
             }
         }
     }
+    
     uefi_call_wrapper(gop->SetMode, 2, gop, best_mode);
 
     g_boot_info.magic = BOOT_MAGIC;
@@ -109,10 +125,13 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
     g_boot_info.height = gop->Mode->Info->VerticalResolution;
     g_boot_info.pixels_per_scanline = gop->Mode->Info->PixelsPerScanLine ? gop->Mode->Info->PixelsPerScanLine : gop->Mode->Info->HorizontalResolution;
 
+    Print(L"[+] GOP Ultra-Wide aktiviert: %dx%d (Modus %d)\n", 
+          g_boot_info.width, g_boot_info.height, best_mode);
+
     // 2. KERNEL.ELF von der EFI-Partition laden
     VOID *elf_file = NULL;
     UINTN elf_size = 0;
-    EFI_STATUS st = load_file(ImageHandle, L"\\KERNEL.ELF", &elf_file, &elf_size);
+    st = load_file(ImageHandle, L"\\KERNEL.ELF", &elf_file, &elf_size);
     if (EFI_ERROR(st)) {
         st = load_file(ImageHandle, L"\\EFI\\BOOT\\KERNEL.ELF", &elf_file, &elf_size);
     }

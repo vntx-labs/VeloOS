@@ -68,6 +68,13 @@ static inline void velo_window_draw_text_colored(velo_window_t win, const char *
     velo_syscall(SYS_DRAW_TEXT_COL, (UINT64)win, (UINT64)text, (UINT64)x, ((UINT64)y << 32) | (UINT32)fg_col);
 }
 
+static inline void velo_window_draw_text_scaled(velo_window_t win, const char *text,
+                                                int x, int y, UINT32 fg_col, int scale) {
+    UINT64 position = ((UINT64)(UINT32)x << 32) | (UINT32)y;
+    UINT64 style = ((UINT64)fg_col << 32) | (UINT32)scale;
+    velo_syscall(SYS_DRAW_TEXT_SCALE, (UINT64)win, (UINT64)text, position, style);
+}
+
 static inline void velo_window_draw_text_auto(velo_window_t win, const char *text, int x, int y, UINT32 bg_color) {
     UINT32 contrast_fg = velo_get_contrast_color(bg_color);
     velo_window_draw_text_colored(win, text, x, y, contrast_fg);
@@ -328,7 +335,12 @@ static inline void velo_gfd_init(VeloFileDialog *dlg, int mode, const char *init
     if (initial_path && initial_path[0]) {
         snprintf(dlg->current_path, sizeof(dlg->current_path), "%s", initial_path);
     } else {
-        strcpy(dlg->current_path, "C:/Users/Desktop");
+        VeloSysInfo info;
+        if (velo_syscall(SYS_GET_SYSINFO, (UINT64)&info, 0, 0, 0) == 0 && info.home_dir[0]) {
+            snprintf(dlg->current_path, sizeof(dlg->current_path), "%s/Desktop", info.home_dir);
+        } else {
+            strcpy(dlg->current_path, "/home/admin/Desktop");
+        }
     }
     
     dlg->filename_input[0] = '\0';

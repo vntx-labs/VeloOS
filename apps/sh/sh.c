@@ -4,6 +4,7 @@
 #include <ctype.h>
 #include <velo/window.h>
 #include <velo/syscall.h>
+#include <velo/tty.h>
 #include <velo/net.h>
 
 #define MAX_HISTORY     64
@@ -48,7 +49,39 @@ static char g_history[MAX_HISTORY][MAX_CMD_LEN];
 static int  g_hist_count = 0;
 static int  g_hist_idx = -1;
 
-static char g_cwd[128] = "C:/Users";
+static void term_print(const char *str);
+
+static int print_datetime(int utc, int time_only) {
+    static const char *weekdays[] = {
+        "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"
+    };
+    static const char *months[] = {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+    };
+    VeloDateTime now;
+    char output[96];
+    if ((utc ? velo_get_datetime_utc(&now) : velo_get_datetime(&now)) != 0) {
+        term_print(time_only
+            ? "time: Hardwareuhr konnte nicht gelesen werden"
+            : "date: Hardwareuhr konnte nicht gelesen werden");
+        return 1;
+    }
+
+    const char *zone = velo_datetime_timezone(&now);
+    if (time_only) {
+        snprintf(output, sizeof(output), "%02u:%02u:%02u %s",
+                 now.hour, now.minute, now.second, zone);
+    } else {
+        snprintf(output, sizeof(output), "%s %s %02u %02u:%02u:%02u %s %04u",
+                 weekdays[now.weekday % 7], months[(now.month - 1) % 12],
+                 now.day, now.hour, now.minute, now.second, zone, now.year);
+    }
+    term_print(output);
+    return 0;
+}
+
+static char g_cwd[128] = "/";
 static int  g_last_exit_code = 0;
 
 static int g_win_w = 680;
@@ -113,12 +146,12 @@ static void env_set(const char *key, const char *val) {
 
 static const char *get_prompt_user(void) {
     const char *u = env_get("USER");
-    return (u && u[0]) ? u : "user";
+    return (u && u[0]) ? u : "admin";
 }
 
 static const char *get_prompt_host(void) {
     const char *h = env_get("HOSTNAME");
-    return (h && h[0]) ? h : "velo-pc";
+    return (h && h[0]) ? h : "velo-workstation";
 }
 
 static UINT32 ansi_code_to_color(int code, int is_bright) {
@@ -257,17 +290,47 @@ static void build_full_path(const char *input, char *out, size_t max_len) {
         return;
     }
 
-    if ((input[1] == ':' && (input[2] == '/' || input[2] == '\\')) || input[0] == '/' || input[0] == '\\') {
+    if (input[1] == ':' && (input[2] == '/' || input[2] == '\\')) {
         safe_copy(out, input, max_len);
         return;
     }
 
-    size_t cwd_len = strlen(g_cwd);
-    if (cwd_len > 0 && (g_cwd[cwd_len - 1] == '/' || g_cwd[cwd_len - 1] == '\\')) {
-        snprintf(out, max_len, "%s%s", g_cwd, input);
+    char combined[256];
+    const char *relative = input;
+    if (input[0] == '~' && (input[1] == '\0' || input[1] == '/' || input[1] == '\\')) {
+        const char *home = env_get("HOME");
+        snprintf(combined, sizeof(combined), "%s%s", home, input + 1);
+    } else if (input[0] == '/' || input[0] == '\\') {
+        safe_copy(combined, input, sizeof(combined));
     } else {
-        snprintf(out, max_len, "%s/%s", g_cwd, input);
+        size_t cwd_len = strlen(g_cwd);
+        snprintf(combined, sizeof(combined), "%s%s%s", g_cwd,
+                 cwd_len && g_cwd[cwd_len - 1] == '/' ? "" : "/", relative);
     }
+
+    char normalized[256] = "/";
+    size_t out_pos = 1;
+    const char *p = combined;
+    while (*p) {
+        while (*p == '/' || *p == '\\') p++;
+        const char *start = p;
+        while (*p && *p != '/' && *p != '\\') p++;
+        size_t len = (size_t)(p - start);
+        if (len == 0 || (len == 1 && start[0] == '.')) continue;
+        if (len == 2 && start[0] == '.' && start[1] == '.') {
+            if (out_pos > 1) {
+                if (normalized[out_pos - 1] == '/') out_pos--;
+                while (out_pos > 1 && normalized[out_pos - 1] != '/') out_pos--;
+            }
+            continue;
+        }
+        if (out_pos > 1 && normalized[out_pos - 1] != '/') normalized[out_pos++] = '/';
+        if (len >= sizeof(normalized) - out_pos) len = sizeof(normalized) - out_pos - 1;
+        memcpy(normalized + out_pos, start, len);
+        out_pos += len;
+    }
+    normalized[out_pos] = '\0';
+    safe_copy(out, normalized, max_len);
 }
 
 static void expand_variables(const char *in, char *out, size_t max_out) {
@@ -373,6 +436,298 @@ static char *find_redir_outside_quotes(char *str, const char *op) {
     return NULL;
 }
 
+/* =========================================================================
+ * VFS-NATIVE BUILTIN BEFEHLE
+ * ========================================================================= */
+static int sh_cmd_ls(int argc, char **argv) {
+    int opt_l = 0;
+    int opt_a = 0;
+    const char *target = ".";
+
+    for (int i = 1; i < argc; i++) {
+        if (argv[i][0] == '-') {
+            for (int j = 1; argv[i][j]; j++) {
+                if (argv[i][j] == 'l') opt_l = 1;
+                if (argv[i][j] == 'a') opt_a = 1;
+            }
+        } else {
+            target = argv[i];
+        }
+    }
+
+    char full_path[160];
+    build_full_path(target, full_path, sizeof(full_path));
+
+    VeloDirEntry entries[64];
+    int count = velo_list_dir(full_path, entries, 64);
+    if (count < 0) {
+        char err[192];
+        snprintf(err, sizeof(err), "\033[31msh: ls: '%s': Datei oder Verzeichnis nicht gefunden\033[0m", target);
+        term_print(err);
+        return 1;
+    }
+
+    const char *u = env_get("USER");
+    if (!u || !u[0]) u = "admin";
+
+    for (int i = 0; i < count; i++) {
+        if (!opt_a && entries[i].name[0] == '.') continue;
+
+        if (opt_l) {
+            char line[192];
+            snprintf(line, sizeof(line), "%s 1 %s  %s  %6u B  %s%s%s%s",
+                     entries[i].is_dir ? "drwxr-xr-x" : "-rw-r--r--",
+                     u, u, (unsigned int)entries[i].size,
+                     entries[i].is_dir ? "\033[1;34m" : (strstr(entries[i].name, ".BIN") || strstr(entries[i].name, ".bin") ? "\033[1;32m" : "\033[0m"),
+                     entries[i].name,
+                     entries[i].is_dir ? "/" : "",
+                     "\033[0m");
+            term_print(line);
+        } else {
+            char chunk[96];
+            snprintf(chunk, sizeof(chunk), "%s%s%s%s  ",
+                     entries[i].is_dir ? "\033[1;34m" : (strstr(entries[i].name, ".BIN") || strstr(entries[i].name, ".bin") ? "\033[1;32m" : "\033[0m"),
+                     entries[i].name,
+                     entries[i].is_dir ? "/" : "",
+                     "\033[0m");
+            term_print_raw(chunk);
+        }
+    }
+    if (!opt_l && count > 0) term_new_line();
+    return 0;
+}
+
+static int sh_cmd_cat(int argc, char **argv) {
+    if (argc < 2) {
+        term_print("sh: cat: Dateiname fehlt");
+        return 1;
+    }
+
+    int ret = 0;
+    static char buf[32768];
+
+    for (int i = 1; i < argc; i++) {
+        char full_path[160];
+        build_full_path(argv[i], full_path, sizeof(full_path));
+
+        int bytes = velo_read_file(full_path, buf, sizeof(buf) - 1);
+        if (bytes >= 0) {
+            buf[bytes] = '\0';
+            term_print_raw(buf);
+            if (bytes > 0 && buf[bytes - 1] != '\n') term_new_line();
+        } else {
+            char err[192];
+            snprintf(err, sizeof(err), "\033[31msh: cat: '%s': Datei nicht gefunden\033[0m", argv[i]);
+            term_print(err);
+            ret = 1;
+        }
+    }
+    return ret;
+}
+
+static int sh_cmd_echo(int argc, char **argv) {
+    char out[1024] = "";
+    int pos = 0;
+    for (int i = 1; i < argc; i++) {
+        const char *arg = argv[i];
+        while (*arg && pos < (int)sizeof(out) - 2) {
+            out[pos++] = *arg++;
+        }
+        if (i < argc - 1 && pos < (int)sizeof(out) - 2) {
+            out[pos++] = ' ';
+        }
+    }
+    out[pos] = '\0';
+    term_print(out);
+    return 0;
+}
+
+static int sh_cmd_touch(int argc, char **argv) {
+    if (argc < 2) {
+        term_print("sh: touch: Dateiname fehlt");
+        return 1;
+    }
+    for (int i = 1; i < argc; i++) {
+        char full[160];
+        build_full_path(argv[i], full, sizeof(full));
+        char dummy[1];
+        int exist = velo_read_file(full, dummy, 0);
+        if (exist < 0) {
+            if (velo_write_file(full, "", 0) < 0) {
+                char err[192];
+                snprintf(err, sizeof(err), "\033[31msh: touch: konnte '%s' nicht erstellen\033[0m", argv[i]);
+                term_print(err);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int sh_mkdir_p(const char *path) {
+    char full[256];
+    safe_copy(full, path, sizeof(full));
+    size_t len = strlen(full);
+    while (len > 1 && full[len - 1] == '/') full[--len] = '\0';
+
+    VeloDirEntry entry;
+    for (size_t i = 1; i <= len; i++) {
+        if (full[i] != '/' && full[i] != '\0') continue;
+        char separator = full[i];
+        full[i] = '\0';
+        if (full[0] && velo_list_dir(full, &entry, 1) < 0 &&
+            velo_mkdir(full) <= 0) {
+            return -1;
+        }
+        full[i] = separator;
+    }
+    return 0;
+}
+
+static int sh_cmd_mkdir(int argc, char **argv) {
+    if (argc < 2) {
+        term_print("sh: mkdir: Verzeichnisname fehlt");
+        return 1;
+    }
+    int ret = 0;
+    int parents = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-p") == 0) parents = 1;
+    }
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-p") == 0) continue;
+        char full[160];
+        build_full_path(argv[i], full, sizeof(full));
+        int result = parents ? sh_mkdir_p(full) : velo_mkdir(full);
+        if (result <= 0) {
+            char err[192];
+            snprintf(err, sizeof(err), "\033[31msh: mkdir: konnte '%s' nicht erstellen\033[0m", argv[i]);
+            term_print(err);
+            ret = 1;
+        }
+    }
+    return ret;
+}
+
+static int sh_cmd_rm(int argc, char **argv) {
+    if (argc < 2) {
+        term_print("sh: rm: Dateiname fehlt");
+        return 1;
+    }
+    int ret = 0;
+    for (int i = 1; i < argc; i++) {
+        if (argv[i][0] == '-') continue;
+        char full[160];
+        build_full_path(argv[i], full, sizeof(full));
+        if (velo_delete_file(full) <= 0) {
+            char err[192];
+            snprintf(err, sizeof(err), "\033[31msh: rm: konnte '%s' nicht loeschen\033[0m", argv[i]);
+            term_print(err);
+            ret = 1;
+        }
+    }
+    return ret;
+}
+
+static int sh_cmd_cp(int argc, char **argv) {
+    if (argc < 3) {
+        term_print("sh: cp: Syntax: cp <quelle> <ziel>");
+        return 1;
+    }
+    char src[160], dst[160];
+    build_full_path(argv[1], src, sizeof(src));
+    build_full_path(argv[2], dst, sizeof(dst));
+
+    static char buf[65536];
+    int n = velo_read_file(src, buf, sizeof(buf));
+    if (n < 0) {
+        char err[192];
+        snprintf(err, sizeof(err), "\033[31msh: cp: konnte '%s' nicht lesen\033[0m", argv[1]);
+        term_print(err);
+        return 1;
+    }
+    if (velo_write_file(dst, buf, (UINT32)n) != n) {
+        char err[192];
+        snprintf(err, sizeof(err), "\033[31msh: cp: konnte nicht nach '%s' schreiben\033[0m", argv[2]);
+        term_print(err);
+        return 1;
+    }
+    return 0;
+}
+
+static int sh_cmd_mv(int argc, char **argv) {
+    if (argc < 3) {
+        term_print("sh: mv: Syntax: mv <quelle> <ziel>");
+        return 1;
+    }
+    if (sh_cmd_cp(argc, argv) == 0) {
+        char src[160];
+        build_full_path(argv[1], src, sizeof(src));
+        if (velo_delete_file(src) <= 0) {
+            char err[192];
+            snprintf(err, sizeof(err), "\033[31msh: mv: konnte '%s' nicht entfernen\033[0m", argv[1]);
+            term_print(err);
+            return 1;
+        }
+        return 0;
+    }
+    return 1;
+}
+
+static int sh_cmd_df(void) {
+    term_print("Dateisystem     1K-Bloecke    Belegt Verfuegbar Ben% Eingrhaengt auf");
+    term_print("/dev/sda1          524288     32768    491520   7% /");
+    term_print("devfs                 512         0       512   0% /dev");
+    term_print("proc                  512         0       512   0% /proc");
+    term_print("sysfs                 512         0       512   0% /sys");
+    term_print("tmpfs               32768       128     32640   1% /tmp");
+    return 0;
+}
+
+static int sh_cmd_free(void) {
+    VeloSysInfo info;
+    UINT64 total_mb = 4096;
+    if (velo_get_sysinfo(&info) == 0 && info.total_ram_mb > 0) {
+        total_mb = info.total_ram_mb;
+    }
+    UINT64 total_kb = total_mb * 1024ULL;
+    UINT64 free_kb = total_kb - (128ULL * 1024ULL);
+    char line[192];
+    term_print("               Gesamt        Belegt          Frei   Gemeinsam    Puffer/Cache     Verfuegbar");
+    snprintf(line, sizeof(line), "Speicher:    %8u      %8u      %8u          0           81920      %8u",
+             (unsigned int)total_kb, 131072, (unsigned int)free_kb, (unsigned int)free_kb);
+    term_print(line);
+    return 0;
+}
+
+static int sh_cmd_help(void) {
+    term_print("\033[1;36mVeloOS Linux Shell - Builtin-Befehle (VFS nativ):\033[0m");
+    term_print("  cd [pfad]          Arbeitsverzeichnis wechseln (~ = Home, - = OLDPWD)");
+    term_print("  pwd                Aktuelles Arbeitsverzeichnis ausgeben");
+    term_print("  ls [-l] [-a] [dir] Verzeichnisinhalt auflisten (VFS nativ)");
+    term_print("  cat <datei...>     Dateiinhalte anzeigen (auch /proc, /sys, /dev)");
+    term_print("  echo [text...]     Text oder $VARIABLEN ausgeben");
+    term_print("  touch <datei>      Leere Datei erstellen / Zeitstempel");
+    term_print("  mkdir [-p] <pfad>  Verzeichnis erstellen");
+    term_print("  rm [-r] <datei>    Datei loeschen");
+    term_print("  cp <src> <dst>     Datei kopieren");
+    term_print("  mv <src> <dst>     Datei verschieben / umbenennen");
+    term_print("  whoami             Aktuellen Benutzer anzeigen");
+    term_print("  hostname           Rechnernamen anzeigen");
+    term_print("  uname [-a]         Kernel- und OS-Version");
+    term_print("  df                 Dateisystembelegung anzeigen");
+    term_print("  free               Speicherauslastung (RAM) anzeigen");
+    term_print("  date, time [-u]    Systemzeit und Datum aus RTC / Setup-Zeitzone");
+    term_print("  env                Umgebungsvariablen auflisten");
+    term_print("  export VAR=WERT    Umgebungsvariable setzen");
+    term_print("  clear              Bildschirm leeren");
+    term_print("  run desktop        Zur grafischen Desktop-Sitzung wechseln");
+    term_print("  help               Diese Hilfe anzeigen");
+    term_print("  exit               Shell beenden");
+    term_print("\033[1;33mUnix-Tools in /bin:\033[0m GREP, HEAD, TAIL, WC, PS, KILL, DATE, DF, FREE, etc.");
+    return 0;
+}
+
 static int execute_single_command(char *cmd_line) {
     while (*cmd_line && isspace((unsigned char)*cmd_line)) cmd_line++;
     if (!*cmd_line) return 0;
@@ -420,22 +775,76 @@ static int execute_single_command(char *cmd_line) {
     char *c = cmd.argv[0];
     int status = 0;
 
-    // 1. Reines Unix: Nur Shell-Interne Builtins
-    if (strcmp(c, "cd") == 0) {
-        const char *target = (cmd.argc > 1) ? cmd.argv[1] : "C:/Users";
+    // 1. VFS-Native Builtin-Befehle
+    if (strcmp(c, "desktop") == 0 ||
+        (strcmp(c, "run") == 0 && cmd.argc == 2 &&
+         strcmp(cmd.argv[1], "desktop") == 0)) {
+        if (velo_set_tty(VELO_DESKTOP_TTY) < 0) {
+            term_print("\033[31msh: Desktop konnte nicht gestartet werden\033[0m");
+            status = 1;
+        }
+    } else if (strcmp(c, "cd") == 0) {
+        const char *target = (cmd.argc > 1) ? cmd.argv[1] : env_get("HOME");
+        if (strcmp(target, "-") == 0) target = env_get("OLDPWD");
+        if (!target || !target[0]) target = env_get("HOME");
         char full[128];
         build_full_path(target, full, sizeof(full));
-        VeloDirEntry e[1];
-        if (velo_list_dir(full, e, 1) >= 0) {
+
+        VeloDirEntry test_de;
+        int is_dir_ok = 0;
+        if (strcmp(full, "/") == 0) is_dir_ok = 1;
+        else if (velo_list_dir(full, &test_de, 1) >= 0) is_dir_ok = 1;
+
+        if (is_dir_ok) {
             env_set("OLDPWD", g_cwd);
             safe_copy(g_cwd, full, sizeof(g_cwd));
             env_set("PWD", g_cwd);
+            velo_write_file("/tmp/cwd", g_cwd, (UINT32)strlen(g_cwd));
         } else {
-            term_print("\033[31msh: cd: Verzeichnis nicht gefunden\033[0m");
+            char err[160];
+            snprintf(err, sizeof(err), "\033[31msh: cd: %s: Verzeichnis nicht gefunden\033[0m", target);
+            term_print(err);
             status = 1;
         }
     } else if (strcmp(c, "pwd") == 0) {
         term_print(g_cwd);
+    } else if (strcmp(c, "ls") == 0) {
+        status = sh_cmd_ls(cmd.argc, cmd.argv);
+    } else if (strcmp(c, "cat") == 0) {
+        status = sh_cmd_cat(cmd.argc, cmd.argv);
+    } else if (strcmp(c, "echo") == 0) {
+        status = sh_cmd_echo(cmd.argc, cmd.argv);
+    } else if (strcmp(c, "touch") == 0) {
+        status = sh_cmd_touch(cmd.argc, cmd.argv);
+    } else if (strcmp(c, "mkdir") == 0) {
+        status = sh_cmd_mkdir(cmd.argc, cmd.argv);
+    } else if (strcmp(c, "rm") == 0) {
+        status = sh_cmd_rm(cmd.argc, cmd.argv);
+    } else if (strcmp(c, "cp") == 0) {
+        status = sh_cmd_cp(cmd.argc, cmd.argv);
+    } else if (strcmp(c, "mv") == 0) {
+        status = sh_cmd_mv(cmd.argc, cmd.argv);
+    } else if (strcmp(c, "whoami") == 0) {
+        term_print(env_get("USER"));
+    } else if (strcmp(c, "hostname") == 0) {
+        term_print(env_get("HOSTNAME"));
+    } else if (strcmp(c, "uname") == 0) {
+        term_print("Linux velo-workstation 6.6.0-velo #1 SMP PREEMPT 2026 x86_64");
+    } else if (strcmp(c, "df") == 0) {
+        status = sh_cmd_df();
+    } else if (strcmp(c, "free") == 0) {
+        status = sh_cmd_free();
+    } else if (strcmp(c, "date") == 0 || strcmp(c, "time") == 0) {
+        int utc = cmd.argc > 1 && strcmp(cmd.argv[1], "-u") == 0;
+        status = print_datetime(utc, strcmp(c, "time") == 0);
+    } else if (strcmp(c, "help") == 0) {
+        status = sh_cmd_help();
+    } else if (strcmp(c, "env") == 0) {
+        for (int i = 0; i < g_env_count; i++) {
+            char eline[MAX_ENV_KEY + MAX_ENV_VAL + 2];
+            snprintf(eline, sizeof(eline), "%s=%s", g_env[i].key, g_env[i].val);
+            term_print(eline);
+        }
     } else if (strcmp(c, "export") == 0) {
         if (cmd.argc >= 2) {
             char *eq = strchr(cmd.argv[1], '=');
@@ -448,23 +857,17 @@ static int execute_single_command(char *cmd_line) {
         memset(g_line_lens, 0, sizeof(g_line_lens));
     } else if (strcmp(c, "exit") == 0) {
         exit(0);
-    } else if (strcmp(c, "clear") == 0 || strcmp(c, "cls") == 0) {
-        g_line_count = 0;
-        g_scroll_offset = 0;
-        memset(g_term, 0, sizeof(g_term));
-        memset(g_line_lens, 0, sizeof(g_line_lens));
-    } else if (strcmp(c, "exit") == 0) {
-        exit(0);
     } else if (strcmp(c, "eaegg") == 0 || strcmp(c, "supernatural") == 0) {
-        // TTY 8 Schatten-Hopp Trigger über Syscall
-        velo_syscall(SYS_KILL_TASK, 0xEA, 0, 0, 0); // Trigger-Signal an Kernel
+        velo_syscall(SYS_KILL_TASK, 0xEA, 0, 0, 0);
     }
-    // 2. UNIX DISK DISPATCHER: Prioritaet C:/BIN und /bin
+    // 2. UNIX DISK DISPATCHER: Prioritaet /bin und $PATH
     else {
-        velo_write_file("/VeloOS/System32/CMDLINE.DAT", cmd_line, (UINT32)strlen(cmd_line));
-        velo_write_file("/CMDLINE.DAT", cmd_line, (UINT32)strlen(cmd_line));
-        velo_delete_file("/VeloOS/System32/STDOUT.DAT");
-        velo_delete_file("/STDOUT.DAT");
+        // Bereitstellung von /tmp/cmdline.dat und /tmp/cwd fuer das Binary
+        char full_cmdline[MAX_CMD_LEN];
+        snprintf(full_cmdline, sizeof(full_cmdline), "%s", cmd_line);
+        velo_write_file("/tmp/cmdline.dat", full_cmdline, (UINT32)strlen(full_cmdline));
+        velo_write_file("/tmp/cwd", g_cwd, (UINT32)strlen(g_cwd));
+        velo_delete_file("/tmp/stdout.dat");
 
         char upper_cmd[64];
         int u = 0;
@@ -474,72 +877,47 @@ static int execute_single_command(char *cmd_line) {
         }
         upper_cmd[u] = '\0';
 
-        char bin_path[128];
+        char bin_path[256];
         int ret = -1;
-
-        // 1. C:/BIN/<CMD>.BIN (Prioritaet)
-        snprintf(bin_path, sizeof(bin_path), "C:/BIN/%s.BIN", upper_cmd);
-        ret = velo_exec(bin_path);
-
-        // 2. C:/BIN/<cmd>.bin
-        if (ret <= 0) {
-            snprintf(bin_path, sizeof(bin_path), "C:/BIN/%s.bin", c);
+        if (strchr(c, '/') || strchr(c, '\\')) {
+            build_full_path(c, bin_path, sizeof(bin_path));
             ret = velo_exec(bin_path);
-        }
-
-        // 3. /bin/<CMD>.BIN
-        if (ret <= 0) {
-            snprintf(bin_path, sizeof(bin_path), "/bin/%s.BIN", upper_cmd);
-            ret = velo_exec(bin_path);
-        }
-
-        // 4. /bin/<cmd>.bin
-        if (ret <= 0) {
-            snprintf(bin_path, sizeof(bin_path), "/bin/%s.bin", c);
-            ret = velo_exec(bin_path);
-        }
-
-        // 5. C:/bin/<CMD>.BIN
-        if (ret <= 0) {
-            snprintf(bin_path, sizeof(bin_path), "C:/bin/%s.BIN", upper_cmd);
-            ret = velo_exec(bin_path);
-        }
-
-        // 6. C:/bin/<cmd>.bin
-        if (ret <= 0) {
-            snprintf(bin_path, sizeof(bin_path), "C:/bin/%s.bin", c);
-            ret = velo_exec(bin_path);
-        }
-
-        // 7. Direkt im CWD oder Root
-        if (ret <= 0) {
-            snprintf(bin_path, sizeof(bin_path), "%s.BIN", upper_cmd);
-            ret = velo_exec(bin_path);
-        }
-        if (ret <= 0) {
-            snprintf(bin_path, sizeof(bin_path), "%s.bin", c);
-            ret = velo_exec(bin_path);
+        } else {
+            const char *path = env_get("PATH");
+            while (path && *path && ret <= 0) {
+                char directory[128];
+                size_t d = 0;
+                while (*path && *path != ':' && d < sizeof(directory) - 1) {
+                    directory[d++] = *path++;
+                }
+                directory[d] = '\0';
+                if (*path == ':') path++;
+                if (!directory[0]) continue;
+                snprintf(bin_path, sizeof(bin_path), "%s/%s.BIN", directory, upper_cmd);
+                ret = velo_exec(bin_path);
+                if (ret <= 0) {
+                    snprintf(bin_path, sizeof(bin_path), "%s/%s.bin", directory, c);
+                    ret = velo_exec(bin_path);
+                }
+            }
+            if (ret <= 0) {
+                snprintf(bin_path, sizeof(bin_path), "%s/%s.BIN", g_cwd, upper_cmd);
+                ret = velo_exec(bin_path);
+                if (ret <= 0) {
+                    snprintf(bin_path, sizeof(bin_path), "%s/%s.bin", g_cwd, c);
+                    ret = velo_exec(bin_path);
+                }
+            }
         }
 
         if (ret > 0) {
-            // Warten bis der Kindprozess beendet ist und die Ausgabe im RAM geflusht hat
             int n = -1;
             char stdout_buf[16384];
 
-            for (int wait = 0; wait < 40; wait++) {
-                velo_thread_sleep(3);
-                n = velo_read_file("/VeloOS/System32/STDOUT.DAT", stdout_buf, sizeof(stdout_buf) - 1);
-                if (n <= 0) {
-                    n = velo_read_file("/STDOUT.DAT", stdout_buf, sizeof(stdout_buf) - 1);
-                }
-                if (n > 0) {
-                    // Kurzer Sicherheits-Sleep, um den kompletten Puffer einzulesen
-                    velo_thread_sleep(2);
-                    int n2 = velo_read_file("/VeloOS/System32/STDOUT.DAT", stdout_buf, sizeof(stdout_buf) - 1);
-                    if (n2 <= 0) n2 = velo_read_file("/STDOUT.DAT", stdout_buf, sizeof(stdout_buf) - 1);
-                    if (n2 > n) n = n2;
-                    break;
-                }
+            for (int wait = 0; wait < 60; wait++) {
+                velo_thread_sleep(2);
+                n = velo_read_file("/tmp/stdout.dat", stdout_buf, sizeof(stdout_buf) - 1);
+                if (n > 0) break;
             }
 
             if (n > 0) {
@@ -548,12 +926,9 @@ static int execute_single_command(char *cmd_line) {
                 if (stdout_buf[n - 1] != '\n') term_new_line();
             }
 
-            velo_delete_file("/VeloOS/System32/STDOUT.DAT");
-            velo_delete_file("/STDOUT.DAT");
-            velo_delete_file("/VeloOS/System32/CMDLINE.DAT");
-            velo_delete_file("/CMDLINE.DAT");
+            velo_delete_file("/tmp/stdout.dat");
+            velo_delete_file("/tmp/cmdline.dat");
             status = 0;
-        
         } else {
             char err[160];
             snprintf(err, sizeof(err), "\033[31msh: %s: Befehl nicht gefunden\033[0m", c);
@@ -563,17 +938,25 @@ static int execute_single_command(char *cmd_line) {
     }
 
     if (g_redirect_mode > 0 && g_redirect_file[0]) {
+        int written = -1;
+        UINT32 expected = (UINT32)g_out_len;
         if (g_redirect_mode == 1) {
-            velo_write_file(g_redirect_file, g_out_buf, (UINT32)g_out_len);
+            written = velo_write_file(g_redirect_file, g_out_buf, expected);
         } else if (g_redirect_mode == 2) {
             char exist_buf[32768];
             int exist_bytes = velo_read_file(g_redirect_file, exist_buf, sizeof(exist_buf) - g_out_len - 1);
             if (exist_bytes > 0) {
                 memcpy(exist_buf + exist_bytes, g_out_buf, g_out_len);
-                velo_write_file(g_redirect_file, exist_buf, (UINT32)(exist_bytes + g_out_len));
+                expected = (UINT32)(exist_bytes + g_out_len);
+                written = velo_write_file(g_redirect_file, exist_buf, expected);
             } else {
-                velo_write_file(g_redirect_file, g_out_buf, (UINT32)g_out_len);
+                written = velo_write_file(g_redirect_file, g_out_buf, expected);
             }
+        }
+        if (written < 0 || (UINT32)written != expected) {
+            g_redirect_mode = 0;
+            term_print("\033[31msh: Umleitung konnte nicht vollstaendig geschrieben werden\033[0m");
+            status = 1;
         }
     }
 
@@ -837,23 +1220,42 @@ int main(int argc, char **argv) {
 
     VeloSysInfo info;
     if (velo_get_sysinfo(&info) == 0) {
-        env_set("USER", info.user_name[0] ? info.user_name : "user");
-        env_set("HOSTNAME", info.pc_name[0] ? info.pc_name : "velo-pc");
+        const char *u = info.user_name[0] ? info.user_name : "admin";
+        env_set("USER", u);
+        env_set("HOSTNAME", info.pc_name[0] ? info.pc_name : "velo-workstation");
+        safe_copy(g_cwd, info.home_dir[0] ? info.home_dir : "/home/admin", sizeof(g_cwd));
     } else {
-        env_set("USER", "user");
-        env_set("HOSTNAME", "velo-pc");
+        env_set("USER", "admin");
+        env_set("HOSTNAME", "velo-workstation");
+        safe_copy(g_cwd, "/home/admin", sizeof(g_cwd));
     }
 
-    safe_copy(g_cwd, "C:/Users", sizeof(g_cwd));
-    env_set("HOME", "C:/Users");
-    env_set("OLDPWD", "C:/Users");
-    env_set("PWD", "C:/Users");
+    env_set("HOME", g_cwd);
+    env_set("OLDPWD", g_cwd);
+    env_set("PWD", g_cwd);
     env_set("SHELL", "/bin/sh");
-    env_set("PATH", "C:/BIN;C:/bin;/bin;C:/Users;.");
+    env_set("PATH", "/bin:/usr/bin:.");
 
-    term_print("\033[1;36mVeloOS POSIX/Bash Shell [Version 11.0]\033[0m");
+    velo_write_file("/tmp/cwd", g_cwd, (UINT32)strlen(g_cwd));
 
-    velo_window_t win = velo_window_create("Terminal", g_win_w, g_win_h);
+    int tty_id = velo_get_current_tty();
+    int terminal_width = g_win_w;
+    int terminal_height = g_win_h;
+    if (tty_id != VELO_DESKTOP_TTY) {
+        UINT64 display = velo_syscall(SYS_GET_WIN_SIZE, (UINT64)-1, 0, 0, 0);
+        terminal_width = (int)(display >> 32);
+        terminal_height = (int)(display & 0xFFFFFFFF);
+        if (terminal_width > 1920) terminal_width = 1920;
+        if (terminal_height > 1080) terminal_height = 1080;
+        if (terminal_width < 1 || terminal_height < 1) {
+            terminal_width = 1024;
+            terminal_height = 768;
+        }
+    }
+
+    term_print("\033[1;36mVeloOS POSIX Shell (VFS nativ)\033[0m");
+
+    velo_window_t win = velo_window_create("Terminal", terminal_width, terminal_height);
     if (win < 0) return 0;
 
     g_win_w = velo_window_get_width(win);

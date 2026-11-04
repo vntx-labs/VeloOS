@@ -14,7 +14,7 @@ typedef uint64_t  UINTN;
 typedef void      VOID;
 #endif
 
-#define MAX_TASKS 8
+#define MAX_TASKS 64
 #define TASK_STACK_SIZE 1048576 // 1 MB Stack pro Task
 #define TASK_EVENT_QUEUE_SIZE 32
 #define APIC_TIMER_VECTOR 0x40
@@ -48,6 +48,7 @@ typedef struct __attribute__((aligned(64))) {
     UINT8 *stack_base;
     UINT8 *user_stack_base;
     int is_user;
+    int tty_id;
     int state;
     UINT32 sleep_ticks;
     UINT32 ticks_run;
@@ -83,12 +84,19 @@ void sched_start(void);
 int  task_create(const char *name, TaskEntry entry);
 int  task_create_user(const char *name, UINT64 entry_point, UINT64 *cr3_pml4, UINT64 heap_start, UINT64 heap_max);
 int  task_spawn_app(const char *filename);
+int  task_spawn_app_on_tty(const char *filename, int tty_id);
+int  task_find_app_on_tty(const char *filename, int tty_id);
+void task_kill_user(int task_id);
+void task_kill_app_on_tty(const char *filename, int tty_id);
+void task_kill_tty_user_tasks(int tty_id);
+int  task_get_tty_id(int task_id);
 void task_yield(void);
 void task_sleep(UINT32 ticks);
 void task_exit(void);
 int  task_get_current_id(void);
 int  task_get_count(void);
 Task* task_get_current(void);
+void sched_sysrq_dump_tasks(int sleeping_only);
 
 /* Prozess-spezifisches Input-Routing */
 void task_push_event(int task_id, int type, int x, int y, char key, int sx, int sy);

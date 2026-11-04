@@ -1,43 +1,48 @@
 #include <stdio.h>
 #include <string.h>
-
-static inline unsigned char inb_cmos(unsigned short port) {
-    unsigned char res;
-    __asm__ volatile("inb %1, %0" : "=a"(res) : "Nd"(port));
-    return res;
-}
-
-static inline void outb_cmos(unsigned short port, unsigned char val) {
-    __asm__ volatile("outb %0, %1" : : "a"(val), "Nd"(port));
-}
+#include <velo/syscall.h>
 
 int main(int argc, char **argv) {
     int utc = 0, rfc = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-u") || !strcmp(argv[i], "--utc")) utc = 1;
         else if (!strcmp(argv[i], "-R") || !strcmp(argv[i], "--rfc-2822")) rfc = 1;
+        else {
+            printf("date: unrecognized option: %s\n", argv[i]);
+            return 2;
+        }
     }
 
-    outb_cmos(0x70, 0x00); unsigned char s = inb_cmos(0x71);
-    outb_cmos(0x70, 0x02); unsigned char m = inb_cmos(0x71);
-    outb_cmos(0x70, 0x04); unsigned char h = inb_cmos(0x71);
-    outb_cmos(0x70, 0x07); unsigned char day = inb_cmos(0x71);
-    outb_cmos(0x70, 0x08); unsigned char mon = inb_cmos(0x71);
-    outb_cmos(0x70, 0x09); unsigned char yr = inb_cmos(0x71);
+    VeloDateTime now;
+    int result = utc ? velo_get_datetime_utc(&now) : velo_get_datetime(&now);
+    if (result != 0) {
+        printf("date: hardware clock could not be read\n");
+        return 1;
+    }
 
-    int sec_val = (s & 0x0F) + ((s >> 4) * 10);
-    int min_val = (m & 0x0F) + ((m >> 4) * 10);
-    int hr_val  = (h & 0x0F) + ((h >> 4) * 10);
-    int d_val   = (day & 0x0F) + ((day >> 4) * 10);
-    int mo_val  = (mon & 0x0F) + ((mon >> 4) * 10);
-    int y_val   = (yr & 0x0F) + ((yr >> 4) * 10) + 2000;
-
-    if (!utc) hr_val = (hr_val + 1) % 24; // MEZ
+    static const char *weekdays[] = {
+        "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"
+    };
+    static const char *months[] = {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+    };
 
     if (rfc) {
-        printf("%02d.%02d.%04d %02d:%02d:%02d +0100\n", d_val, mo_val, y_val, hr_val, min_val, sec_val);
+        int offset = now.utc_offset_minutes;
+        char sign = offset < 0 ? '-' : '+';
+        if (offset < 0) offset = -offset;
+        printf("%s, %02u %s %04u %02u:%02u:%02u %c%02d%02d\n",
+               weekdays[now.weekday % 7], now.day,
+               months[(now.month - 1) % 12], now.year,
+               now.hour, now.minute, now.second,
+               sign, offset / 60, offset % 60);
     } else {
-        printf("%02d.%02d.%04d %02d:%02d:%02d %s\n", d_val, mo_val, y_val, hr_val, min_val, sec_val, utc ? "UTC" : "MEZ");
+        printf("%s %s %02u %02u:%02u:%02u %s %04u\n",
+               weekdays[now.weekday % 7],
+               months[(now.month - 1) % 12], now.day,
+               now.hour, now.minute, now.second,
+               velo_datetime_timezone(&now), now.year);
     }
     return 0;
 }

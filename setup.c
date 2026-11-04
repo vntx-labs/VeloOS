@@ -9,6 +9,7 @@
 #include "ahci.h"
 #include "fat32.h"
 #include "sched.h"
+#include <velo/password.h>
 
 #ifndef NULL
 #define NULL ((void*)0)
@@ -27,13 +28,13 @@ static int g_step = 0;
 static int g_setup_dirty = 1;
 static int g_last_mx = -1, g_last_my = -1;
 
-char g_user_name_active[32] = "Benutzer";
+char g_user_name_active[32] = "admin";
 char g_pc_name_active[32] = "Velo-PC";
 
-static char g_username_input[32] = "Benutzer";
+static char g_username_input[32] = "admin";
 static char g_password_input[32] = "";
 static char g_pcname_input[32] = "Velo-PC";
-static int g_u_len = 8;
+static int g_u_len = 5;
 static int g_p_len = 0;
 static int g_pc_len = 7;
 static int g_focus = 0;
@@ -334,6 +335,8 @@ static void save_system_config_to_disk(void *target_port) {
     __builtin_memcpy(cfg.magic, "VELO_CFG", 8);
     __builtin_memcpy(cfg.username, g_username_input, 32);
     __builtin_memcpy(cfg.password, g_password_input, 32);
+    velo_password_hash(cfg.username, cfg.password, cfg.password_hash);
+    __builtin_memset(cfg.password, 0, sizeof(cfg.password));
     __builtin_memcpy(cfg.pcname, g_pcname_input, 32);
     cfg.timezone_idx = g_selected_tz;
     cfg.dst_auto = g_dst_auto;
@@ -361,6 +364,17 @@ int load_system_config(SystemConfig *out_cfg) {
         }
 
         if (bytes > 0 && out_cfg->magic[0] == 'V' && out_cfg->magic[1] == 'E' && out_cfg->setup_completed == 1) {
+            if (!out_cfg->password_hash[0]) {
+                velo_password_hash(out_cfg->username, out_cfg->password,
+                                   out_cfg->password_hash);
+                __builtin_memset(out_cfg->password, 0, sizeof(out_cfg->password));
+                fat32_write_file(info->port_addr, "/VeloOS/System32/CONFIG.DAT",
+                                 out_cfg, sizeof(SystemConfig));
+            } else if (out_cfg->password[0]) {
+                __builtin_memset(out_cfg->password, 0, sizeof(out_cfg->password));
+                fat32_write_file(info->port_addr, "/VeloOS/System32/CONFIG.DAT",
+                                 out_cfg, sizeof(SystemConfig));
+            }
             ahci_set_primary_port(info->port_addr);
             if (ahci_get_boot_port() != info->port_addr) {
                 ahci_set_port_hidden(ahci_get_boot_port(), 1);

@@ -1,32 +1,25 @@
-#include <stdio.h>
-#include <string.h>
-#include <velo/syscall.h>
+#include "posix.h"
 
 int main(int argc, char **argv) {
-    int opt_v = 0, opt_f = 0;
-    int arg_idx = 1;
+    (void)argc;
+    char *args[16];
+    int count = parse_cmdline(args, 16);
 
-    for (; arg_idx < argc; arg_idx++) {
-        if (!strcmp(argv[arg_idx], "-v") || !strcmp(argv[arg_idx], "--verbose")) opt_v = 1;
-        else if (!strcmp(argv[arg_idx], "-f") || !strcmp(argv[arg_idx], "--force")) opt_f = 1;
-        else break;
-    }
-
-    if (argc - arg_idx < 2) {
-        printf("mv: Syntax: mv [-f] [-v] <quelle> <ziel>\n");
+    if (count < 3) {
+        println("mv: Quelle und Ziel angeben");
+        velo_exit();
         return 1;
     }
 
-    const char *src = argv[arg_idx];
-    const char *dst = argv[arg_idx + 1];
-
-    if (opt_f) velo_delete_file(dst);
-
-    if (!velo_move_file(src, dst)) {
-        printf("\033[31mmv: Verschieben von '%s' nach '%s' fehlgeschlagen\033[0m\n", src, dst);
-        return 1;
+    static char buf[65536];
+    int n = (int)velo_syscall(SYS_READ_FILE, (UINT64)args[1], (UINT64)buf, sizeof(buf), 0);
+    if (n >= 0) {
+        velo_syscall(SYS_WRITE_FILE, (UINT64)args[2], (UINT64)buf, (UINT32)n, 0);
+        velo_syscall(SYS_DELETE_FILE, (UINT64)args[1], 0, 0, 0);
+    } else {
+        println("mv: Datei nicht gefunden");
     }
 
-    if (opt_v) printf("'%s' -> '%s'\n", src, dst);
+    velo_exit();
     return 0;
 }

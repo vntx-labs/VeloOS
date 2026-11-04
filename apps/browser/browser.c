@@ -53,7 +53,7 @@ static const char* g_default_home_text =
 "  -> http://neverssl.com\n"
 "  -> http://info.cern.ch\n"
 "  -> http://example.com\n"
-"  -> C:/Users/Documents/README.TXT\n\n"
+"  -> ~/Documents/README.TXT\n\n"
 "Tippen Sie eine URL in die Adressleiste und druecken Sie Enter oder [Go].";
 
 static inline int k_isspace(char c) {

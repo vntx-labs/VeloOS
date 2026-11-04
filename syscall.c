@@ -1,19 +1,68 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "syscall.h"
-#include "wm.h"
-#include "ahci.h"
-#include "fat32.h"
+#include "klib.h"
+#include "gfx.h"
+#include "vfs.h"
+#include "font.h"
 #include "mouse.h"
 #include "keyboard.h"
-#include "desktop.h"
 #include "net.h"
 #include "sched.h"
 #include "pmm_vmm.h"
+#include "ahci.h"
+#include "nvme.h"
+#include "setup.h"
+#include <velo/password.h>
+#include "loader.h"
+#include "rtc.h"
+#include <velo/datetime.h>
+#include <velo/icons.h>
+#include <velo/tty.h>
+
+extern int g_intro_active;
+int g_intro_task_id = -1;
+int g_has_config_global = 0;
+extern int g_desktop_alive;
+extern int g_current_tty;
+extern int kernel_switch_tty(int tty_id);
+extern int kernel_authenticate_user(const char *username, const char *password);
+extern void kernel_set_system_config(const SystemConfig *config);
+extern int kernel_get_datetime(VeloDateTime *out, int utc);
+extern int kernel_tty_is_authenticated(int tty_id);
+
+static int app_allowed_before_login(const char *path) {
+    if (!path) return 0;
+    static const char *allowed[] = {
+        "/bin/WM.BIN", "/bin/DESKTOP.BIN", "/bin/SETUP.BIN"
+    };
+    for (UINT32 i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
+        const char *a = path;
+        const char *b = allowed[i];
+        while (*a && *b) {
+            char ca = *a++, cb = *b++;
+            if (ca >= 'a' && ca <= 'z') ca -= 32;
+            if (cb >= 'a' && cb <= 'z') cb -= 32;
+            if (ca != cb) break;
+        }
+        if (!*a && !*b) return 1;
+    }
+    return 0;
+}
+
+extern int g_active_win;
+
+static inline void* USER_PTR(UINT64 p) {
+    return (void*)(uintptr_t)(p & 0x00000000FFFFFFFFULL);
+}
 
 #ifndef NULL
 #define NULL ((void*)0)
 #endif
+
+extern void klog(const char *s);
+extern void klog_hex(UINT64 val);
+extern void klog_dec(UINT64 val);
 
 extern UINTN gop_width;
 extern UINTN gop_height;
@@ -24,35 +73,42 @@ extern char g_pc_name_active[32];
 extern UINT8 g_task_user_stacks[MAX_TASKS][TASK_STACK_SIZE];
 extern Task g_tasks[MAX_TASKS];
 
-static inline void outb_io(unsigned short port, unsigned char val) {
-    __asm__ volatile("outb %0, %1" : : "a"(val), "Nd"(port));
-}
-
-static inline void outw_io(unsigned short port, unsigned short val) {
-    __asm__ volatile("outw %0, %1" : : "a"(val), "Nd"(port));
-}
-
-void swap_buffers(void);
-
-// In syscall.c
-
-#define APP_MAX_SIZE 2097152 // 2 MB pro App
-
-// 4K-Aligned und isoliert
-static UINT8 g_app_buffer[APP_MAX_SIZE] __attribute__((aligned(4096)));
-static UINT8 g_app_exec_memory[MAX_TASKS][APP_MAX_SIZE] __attribute__((aligned(4096)));
-static UINT8 g_user_heap[8388608] __attribute__((aligned(4096))); // 8 MB User-Heap (stabilisiert BSS)
+#define APP_MAX_EXEC_SIZE 16777216
+#define INSTALL_MINIMUM_SECTORS 131072ULL
+static UINT8 g_app_buffer[8388608] __attribute__((aligned(4096)));
+static UINT8 g_app_exec_memory[MAX_TASKS][APP_MAX_EXEC_SIZE] __attribute__((aligned(4096)));
+static UINT8 g_user_heap[8388608] __attribute__((aligned(4096)));
 static UINTN g_heap_offset = 0;
-int g_app_win_ids[MAX_TASKS] = {-1, -1, -1, -1, -1, -1, -1, -1};
+int g_app_win_ids[MAX_TASKS];
 
-static inline void kstr_concat(char *dst, const char *prefix, const char *name, UINTN max_len) {
-    UINTN pos = 0;
-    while (*prefix && pos < max_len - 1) dst[pos++] = *prefix++;
-    while (*name && pos < max_len - 1) dst[pos++] = *name++;
-    dst[pos] = '\0';
-}
+#define MAX_FDS 64
 
 typedef struct {
+    vfs_node_t *node;
+    UINT64 offset;
+    int flags;
+    int in_use;
+} file_desc_t;
+
+static file_desc_t g_fd_table[MAX_FDS];
+
+static int alloc_fd(vfs_node_t *node, int flags) {
+    for (int i = 3; i < MAX_FDS; i++) {
+        if (!g_fd_table[i].in_use) {
+            g_fd_table[i].node = node;
+            g_fd_table[i].offset = 0;
+            g_fd_table[i].flags = flags;
+            g_fd_table[i].in_use = 1;
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* =========================================================================
+ * ELF64 HEADER STRUKTUREN (VeloElf64_Sym kommt sauber aus loader.h)
+ * ========================================================================= */
+ typedef struct {
     UINT8  e_ident[16];
     UINT16 e_type;
     UINT16 e_machine;
@@ -99,78 +155,115 @@ typedef struct {
     INT64  r_addend;
 } __attribute__((packed)) Elf64_Rela;
 
-typedef struct {
-    UINT32 st_name;
-    UINT8  st_info;
-    UINT8  st_other;
-    UINT16 st_shndx;
-    UINT64 st_value;
-    UINT64 st_size;
-} __attribute__((packed)) Elf64_Sym;
-
-static void* get_port_from_path(const char *path) {
-    int port_count = ahci_get_port_count();
-    if (port_count == 0) return NULL;
-
-    if (path && ((path[0] >= 'C' && path[0] <= 'Z') || (path[0] >= 'c' && path[0] <= 'z')) && path[1] == ':') {
-        int target_letter = (path[0] >= 'a') ? (path[0] - 'c') : (path[0] - 'C');
-        int visible_idx = 0;
-        for (int p = 0; p < port_count; p++) {
-            AHCI_PORT_INFO *info = ahci_get_port_info(p);
-            if (!info || !info->active || info->is_hidden) continue;
-            if (visible_idx == target_letter) return info->port_addr;
-            visible_idx++;
-        }
-    }
-
-    return ahci_get_primary_port();
-}
-
 void enable_user_paging(void) {
-    UINT64 cr0;
+    UINT64 cr0, cr3;
     __asm__ volatile("mov %%cr0, %0" : "=r"(cr0));
     cr0 &= ~(1ULL << 16);
     __asm__ volatile("mov %0, %%cr0" : : "r"(cr0));
 
-    UINT64 cr3;
     __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
     UINT64 *pml4 = (UINT64*)(UINTN)(cr3 & 0x000FFFFFFFFFF000ULL);
     if (!pml4) return;
 
     pml4[0] |= (1ULL << 2) | (1ULL << 1);
-
-    UINT64 *pdpt = (UINT64*)(UINTN)(pml4[0] & 0x000FFFFFFFFFF000ULL);
-    if (pdpt) {
-        for (int i = 0; i < 4; i++) {
-            if (pdpt[i] & 1) {
-                pdpt[i] |= (1ULL << 2) | (1ULL << 1);
-
-                if (!(pdpt[i] & 0x80)) {
-                    UINT64 *pd = (UINT64*)(UINTN)(pdpt[i] & 0x000FFFFFFFFFF000ULL);
-                    if (pd) {
-                        for (int j = 0; j < 512; j++) {
-                            if (pd[j] & 1) {
-                                pd[j] |= (1ULL << 2) | (1ULL << 1);
-
-                                if (!(pd[j] & 0x80)) {
-                                    UINT64 *pt = (UINT64*)(UINTN)(pd[j] & 0x000FFFFFFFFFF000ULL);
-                                    if (pt) {
-                                        for (int k = 0; k < 512; k++) {
-                                            if (pt[k] & 1) {
-                                                pt[k] |= (1ULL << 2) | (1ULL << 1);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     __asm__ volatile("mov %0, %%cr3" : : "r"(cr3));
+}
+
+static inline void* sanitize_ptr(UINT64 p) {
+    if ((p & 0xFFFFFFFF80000000ULL) == 0xFFFFFFFF80000000ULL) {
+        return (void*)(uintptr_t)(p & 0x00000000FFFFFFFFULL);
+    }
+    return (void*)(uintptr_t)p;
+}
+
+static int glyph_pixel(const unsigned char *glyph, int x, int y) {
+    if (x < 0 || x >= FONT_WIDTH || y < 0 || y >= FONT_HEIGHT) return 0;
+    return (glyph[y] & (0x80 >> x)) ? 255 : 0;
+}
+
+static int glyph_coverage(const unsigned char *glyph, int x, int y, int scale) {
+    int sx = ((2 * x + 1) * 128 / scale) - 128;
+    int sy = ((2 * y + 1) * 128 / scale) - 128;
+    int x0 = sx / 256, y0 = sy / 256;
+    if (sx < 0 && sx % 256) x0--;
+    if (sy < 0 && sy % 256) y0--;
+    int fx = sx - x0 * 256, fy = sy - y0 * 256;
+    int top = glyph_pixel(glyph, x0, y0) * (256 - fx) +
+              glyph_pixel(glyph, x0 + 1, y0) * fx;
+    int bottom = glyph_pixel(glyph, x0, y0 + 1) * (256 - fx) +
+                 glyph_pixel(glyph, x0 + 1, y0 + 1) * fx;
+    return (top * (256 - fy) + bottom * fy + 32768) >> 16;
+}
+
+static UINT32 blend_glyph_color(UINT32 background, UINT32 foreground,
+                                int coverage) {
+    UINT32 result = 0;
+    for (int shift = 0; shift <= 16; shift += 8) {
+        int bg = (background >> shift) & 0xFF;
+        int fg = (foreground >> shift) & 0xFF;
+        int value = (bg * (255 - coverage) + fg * coverage + 127) / 255;
+        result |= (UINT32)value << shift;
+    }
+    return result;
+}
+
+void init_ring3_and_syscalls(void) {
+    enable_user_paging();
+    g_heap_offset = 0;
+    for (int i = 0; i < MAX_TASKS; i++) g_app_win_ids[i] = -1;
+
+    memset(g_fd_table, 0, sizeof(g_fd_table));
+    g_fd_table[0].node = vfs_resolve_path("/dev/stdin");
+    if (!g_fd_table[0].node) g_fd_table[0].node = vfs_resolve_path("/dev/tty");
+    g_fd_table[0].in_use = 1;
+    g_fd_table[0].flags = 0;
+
+    g_fd_table[1].node = vfs_resolve_path("/dev/stdout");
+    if (!g_fd_table[1].node) g_fd_table[1].node = vfs_resolve_path("/dev/console");
+    g_fd_table[1].in_use = 1;
+    g_fd_table[1].flags = 1;
+
+    g_fd_table[2].node = vfs_resolve_path("/dev/stderr");
+    if (!g_fd_table[2].node) g_fd_table[2].node = vfs_resolve_path("/dev/console");
+    g_fd_table[2].in_use = 1;
+    g_fd_table[2].flags = 1;
+}
+
+static GfxSurface *g_icon_surf = NULL;
+static void icon_pixel_setter(int px, int py, unsigned int color) {
+    if (g_icon_surf && px >= 0 && px < g_icon_surf->width && py >= 0 && py < g_icon_surf->height) {
+        g_icon_surf->surface[py * g_icon_surf->width + px] = color;
+    }
+}
+
+static AHCI_PORT_INFO *get_drive_info_for_port(void *port) {
+    if (!port) return NULL;
+    for (int i = 0; i < ahci_get_port_count(); i++) {
+        AHCI_PORT_INFO *info = ahci_get_port_info(i);
+        if (info && info->active && info->port_addr == port) return info;
+    }
+    return NULL;
+}
+
+static AHCI_PORT_INFO *get_install_target(int target_index) {
+    if (target_index < 0) return NULL;
+
+    void *boot_port = ahci_get_boot_port();
+    AHCI_PORT_INFO *source_info = get_drive_info_for_port(boot_port);
+    UINT64 required_sectors = source_info ? source_info->sector_count
+                                          : INSTALL_MINIMUM_SECTORS;
+    if (required_sectors < INSTALL_MINIMUM_SECTORS)
+        required_sectors = INSTALL_MINIMUM_SECTORS;
+
+    int candidate = 0;
+    for (int i = 0; i < ahci_get_port_count(); i++) {
+        AHCI_PORT_INFO *info = ahci_get_port_info(i);
+        if (!info || !info->active || !info->port_addr ||
+            info->port_addr == boot_port ||
+            info->sector_count < required_sectors) continue;
+        if (candidate++ == target_index) return info;
+    }
+    return NULL;
 }
 
 UINT64 syscall_handler_c(UINT64 num, UINT64 a1, UINT64 a2, UINT64 a3, UINT64 a4) {
@@ -179,110 +272,170 @@ UINT64 syscall_handler_c(UINT64 num, UINT64 a1, UINT64 a2, UINT64 a3, UINT64 a4)
     switch (num) {
         case SYS_EXIT: {
             if (cur_task >= 0 && cur_task < MAX_TASKS && g_app_win_ids[cur_task] >= 0) {
-                wm_close_window(g_app_win_ids[cur_task]);
+                gfx_close_surface_silent(g_app_win_ids[cur_task]);
                 g_app_win_ids[cur_task] = -1;
             }
+
+            if (cur_task == g_intro_task_id || g_intro_active) {
+                g_intro_active = 0;
+                g_intro_task_id = -1;
+                g_desktop_alive = 1;
+            }
+
             task_exit();
             return 0;
         }
 
         case SYS_CREATE_WINDOW: {
-            const char *title = (const char *)a1;
-            int w = (int)a2;
-            int h = (int)a3;
-
-            // 1. Wenn dieser Task bereits ein aktives Fenster hat, wiederverwenden:
-            if (cur_task >= 1 && cur_task < MAX_TASKS) {
-                int existing_id = g_app_win_ids[cur_task];
-                if (existing_id >= 0 && existing_id < MAX_WINDOWS) {
-                    Window *ewin = wm_get_window(existing_id);
-                    if (ewin && !ewin->is_closed) {
-                        wm_focus_window(existing_id);
-                        return (UINT64)existing_id;
-                    }
-                }
-            }
-
-            int win_id = wm_create_window_auto(title, w, h, NULL);
-            if (cur_task >= 1 && cur_task < MAX_TASKS) {
-                g_app_win_ids[cur_task] = win_id;
-            }
-            wm_mark_all_dirty();
-            return (UINT64)win_id;
+            const char *title = (const char *)sanitize_ptr(a1);
+            int w = (int)a2, h = (int)a3;
+            int slot = gfx_create_surface(cur_task, title, w, h);
+            if (cur_task >= 1 && cur_task < MAX_TASKS) g_app_win_ids[cur_task] = slot;
+            return (UINT64)slot;
         }
 
         case SYS_CLEAR_WINDOW: {
             int win_id = (int)a1;
-            Window *win = wm_get_window(win_id);
-            if (!win || win->is_closed) return (UINT64)-1;
-            wm_surface_clear(win_id, win->bg_color);
+            GfxSurface *s = gfx_get_surface(win_id);
+            if (!s) return (UINT64)-1;
+            for (int y = 0; y < s->height; y++) {
+                UINT32 *row = s->surface + y * SURF_PITCH;
+                for (int x = 0; x < s->width; x++) {
+                    row[x] = s->bg_color;
+                }
+            }
             return 0;
         }
 
-        case SYS_DRAW_RECT: {
+        case SYS_DRAW_RECT_COL: {
             int win_id = (int)a1;
-            int rx = (int)(a2 >> 32);
-            int ry = (int)(a2 & 0xFFFFFFFF);
-            int rw = (int)(a3 >> 32);
-            int rh = (int)(a3 & 0xFFFFFFFF);
-            wm_surface_draw_rect(win_id, rx, ry, rw, rh, 0x0093C5FD);
+            int rx = (int)(a2 >> 32), ry = (int)(a2 & 0xFFFFFFFF);
+            int rw = (int)(a3 >> 32), rh = (int)(a3 & 0xFFFFFFFF);
+            UINT32 col = (UINT32)a4;
+            GfxSurface *s = gfx_get_surface(win_id);
+            if (!s) return (UINT64)-1;
+
+            int stride = SURF_PITCH;
+            for (int y = ry; y < ry + rh && y < s->height; y++) {
+                if (y < 0) continue;
+                for (int x = rx; x < rx + rw && x < s->width; x++) {
+                    if (x < 0) continue;
+                    s->surface[y * stride + x] = col;
+                }
+            }
             return 0;
         }
 
         case SYS_DRAW_TEXT: {
             int win_id = (int)a1;
-            const char *text = (const char *)a2;
-            int tx = (int)a3;
-            int ty = (int)a4;
-            wm_surface_draw_text(win_id, text, tx, ty, 0x000F172A);
+            const char *text = (const char *)sanitize_ptr(a2);
+            int tx = (int)a3, ty = (int)a4;
+            GfxSurface *s = gfx_get_surface(win_id);
+            if (!s || !text) return (UINT64)-1;
+
+            int stride = SURF_PITCH;
+            for (int i = 0; text[i]; i++) {
+                unsigned char c = (unsigned char)text[i];
+                const unsigned char *glyph = &fontdata_8x16[(unsigned int)c * FONT_GLYPH_BYTES];
+
+                for (int gy = 0; gy < FONT_HEIGHT; gy++) {
+                    int py = ty + gy;
+                    if (py < 0 || py >= s->height) continue;
+                    unsigned char row = glyph[gy];
+                    for (int gx = 0; gx < FONT_WIDTH; gx++) {
+                        int px = tx + gx;
+                        if (px < 0 || px >= s->width) continue;
+                        if (row & (0x80 >> gx)) s->surface[py * stride + px] = 0x00FFFFFF;
+                    }
+                }
+                tx += FONT_WIDTH;
+            }
+            return 0;
+        }
+
+        case SYS_DRAW_TEXT_COL: {
+            int win_id = (int)a1;
+            const char *text = (const char *)sanitize_ptr(a2);
+            int tx = (int)a3, ty = (int)(a4 >> 32);
+            UINT32 col = (UINT32)(a4 & 0xFFFFFFFF);
+            GfxSurface *s = gfx_get_surface(win_id);
+            if (!s || !text) return (UINT64)-1;
+
+            int stride = SURF_PITCH;
+            int cur_x = tx;
+
+            for (int i = 0; text[i]; i++) {
+                unsigned char c = (unsigned char)text[i];
+                if (c == '\n') { cur_x = tx; ty += 18; continue; }
+                const unsigned char *glyph = &fontdata_8x16[(unsigned int)c * FONT_GLYPH_BYTES];
+
+                for (int gy = 0; gy < FONT_HEIGHT; gy++) {
+                    int py = ty + gy;
+                    if (py < 0 || py >= s->height) continue;
+                    unsigned char row = glyph[gy];
+                    for (int gx = 0; gx < FONT_WIDTH; gx++) {
+                        int px = cur_x + gx;
+                        if (px < 0 || px >= s->width) continue;
+                        if (row & (0x80 >> gx)) s->surface[py * stride + px] = col;
+                    }
+                }
+                cur_x += FONT_WIDTH;
+            }
+            return 0;
+        }
+
+        case SYS_DRAW_TEXT_SCALE: {
+            int win_id = (int)a1;
+            const char *text = (const char *)sanitize_ptr(a2);
+            int tx = (int)(UINT32)(a3 >> 32);
+            int ty = (int)(UINT32)a3;
+            UINT32 color = (UINT32)(a4 >> 32) & 0x00FFFFFF;
+            int scale = (int)(UINT32)a4;
+            GfxSurface *s = gfx_get_surface(win_id);
+            if (!s || !text || scale < 1 || scale > 4) return (UINT64)-1;
+
+            int stride = SURF_PITCH;
+            int cur_x = tx;
+            for (int i = 0; text[i]; i++) {
+                unsigned char c = (unsigned char)text[i];
+                if (c == '\n') {
+                    cur_x = tx;
+                    ty += FONT_HEIGHT * scale;
+                    continue;
+                }
+                const unsigned char *glyph =
+                    &fontdata_8x16[(unsigned int)c * FONT_GLYPH_BYTES];
+                for (int sy = 0; sy < FONT_HEIGHT * scale; sy++) {
+                    int draw_y = ty + sy;
+                    if (draw_y < 0 || draw_y >= s->height) continue;
+                    for (int sx = 0; sx < FONT_WIDTH * scale; sx++) {
+                        int draw_x = cur_x + sx;
+                        if (draw_x < 0 || draw_x >= s->width) continue;
+                        int coverage = glyph_coverage(glyph, sx, sy, scale);
+                        if (coverage) {
+                            UINT32 *pixel = &s->surface[draw_y * stride + draw_x];
+                            *pixel = blend_glyph_color(*pixel, color, coverage);
+                        }
+                    }
+                }
+                cur_x += FONT_WIDTH * scale;
+            }
             return 0;
         }
 
         case SYS_GET_EVENT: {
             int win_id = (int)a1;
-            UserEvent *ev = (UserEvent *)a2;
-            if (!ev) return (UINT64)-1;
-
-            Window *win = wm_get_window(win_id);
-            if (!win || win->is_closed) return (UINT64)-1;
-
-            if (win->is_dirty_content) {
-                win->is_dirty_content = 0;
-                ev->type = VELO_EV_RESIZE;
-                ev->x = win->is_maximized ? win->width : win->width - 12;
-                ev->y = win->is_maximized ? win->height - 30 : win->height - 36;
-                ev->key = 0;
-                ev->scroll_x = 0;
-                ev->scroll_y = 0;
-                return 1;
-            }
-
-            // 1. Zuerst aus der Fenster-Queue lesen
-            WinEvent wev;
-            if (wm_window_pop_event(win_id, &wev)) {
-                ev->type = wev.type;
-                ev->x = wev.x;
-                ev->y = wev.y;
-                ev->key = wev.key;
-                ev->scroll_x = wev.scroll_x;
-                ev->scroll_y = wev.scroll_y;
-                return 1;
-            }
-
-            // 2. Falls leer, aus der Task-Queue lesen
-            if (cur_task >= 0 && cur_task < MAX_TASKS) {
-                if (task_pop_event(cur_task, ev)) {
-                    return 1;
-                }
-            }
-
-            return 0;
+            UserEvent *ev = (UserEvent *)USER_PTR(a2);
+            GfxSurface *s = gfx_get_surface(win_id);
+            if (!s || !ev) return 0;
+            if (s->ev_head == s->ev_tail) return 0;
+            *ev = s->ev_queue[s->ev_head];
+            s->ev_head = (s->ev_head + 1) % 32;
+            return 1;
         }
 
-        case SYS_MARK_DIRTY: {
-            wm_mark_all_dirty();
+        case SYS_MARK_DIRTY:
             return 0;
-        }
 
         case SYS_HEAP_ALLOC: {
             UINTN bytes = (UINTN)a1;
@@ -294,607 +447,581 @@ UINT64 syscall_handler_c(UINT64 num, UINT64 a1, UINT64 a2, UINT64 a3, UINT64 a4)
         }
 
         case SYS_READ_FILE: {
-            const char *filename = (const char *)a1;
-            void *buf = (void *)a2;
-            UINT32 max_len = (UINT32)a3;
-            void *port = get_port_from_path(filename);
-            if (!port) return (UINT64)-1;
-            return (UINT64)fat32_read_file(port, filename, buf, max_len);
+            if (a1 < MAX_FDS && g_fd_table[a1].in_use) {
+                int fd = (int)a1;
+                void *buf = USER_PTR(a2);
+                UINT32 count = (UINT32)a3;
+                if (!g_fd_table[fd].node || !g_fd_table[fd].node->ops || !g_fd_table[fd].node->ops->read) return (UINT64)-1;
+                int bytes = g_fd_table[fd].node->ops->read(g_fd_table[fd].node, g_fd_table[fd].offset, buf, count);
+                if (bytes > 0) g_fd_table[fd].offset += bytes;
+                return (UINT64)bytes;
+            } else {
+                return (UINT64)vfs_read_file((const char *)USER_PTR(a1), USER_PTR(a2), (UINT32)a3);
+            }
         }
 
         case SYS_WRITE_FILE: {
-            const char *filename = (const char *)a1;
-            void *buf = (void *)a2;
-            UINT32 size = (UINT32)a3;
-            void *port = get_port_from_path(filename);
-            if (!port) return 0;
-            return (UINT64)fat32_write_file(port, filename, buf, size);
+            if (a1 == 1 || a1 == 2) {
+                return (UINT64)vfs_write_file("/tmp/stdout.dat", (const void *)USER_PTR(a2), (UINT32)a3);
+            }
+            if (a1 < MAX_FDS && g_fd_table[a1].in_use) {
+                int fd = (int)a1;
+                if (!g_fd_table[fd].node || !g_fd_table[fd].node->ops || !g_fd_table[fd].node->ops->write) return (UINT64)-1;
+                int bytes = g_fd_table[fd].node->ops->write(g_fd_table[fd].node, g_fd_table[fd].offset, (const void *)USER_PTR(a2), (UINT32)a3);
+                if (bytes > 0) g_fd_table[fd].offset += bytes;
+                return (UINT64)bytes;
+            } else {
+                return (UINT64)vfs_write_file((const char *)USER_PTR(a1), (const void *)USER_PTR(a2), (UINT32)a3);
+            }
         }
 
-        case SYS_LIST_FILES: {
-            const char *path = (const char *)a1;
-            VeloDirEntry *out_entries = (VeloDirEntry *)a2;
-            int max_count = (int)a3;
-            void *port = get_port_from_path(path);
-            if (!port) return 0;
-            return (UINT64)fat32_list_dir(port, path, out_entries, max_count);
-        }
+        case SYS_LIST_FILES:
+            return (UINT64)vfs_list_dir((const char *)USER_PTR(a1), (VeloDirEntry *)USER_PTR(a2), (int)a3);
 
         case SYS_EXEC_APP: {
-            const char *app_name = (const char *)a1;
-            return (UINT64)task_spawn_app(app_name);
+            const char *path = (const char *)USER_PTR(a1);
+            if (!kernel_tty_is_authenticated(g_current_tty) &&
+                !app_allowed_before_login(path)) return (UINT64)-1;
+            return (UINT64)task_spawn_app(path);
         }
 
-        case SYS_DRAW_RECT_COL: {
-            int win_id = (int)a1;
-            int rx = (int)(a2 >> 32);
-            int ry = (int)(a2 & 0xFFFFFFFF);
-            int rw = (int)(a3 >> 32);
-            int rh = (int)(a3 & 0xFFFFFFFF);
-            UINT32 col = (UINT32)a4;
-            wm_surface_draw_rect(win_id, rx, ry, rw, rh, col);
+        case SYS_EXEC_APP_TTY: {
+            const char *path = (const char *)USER_PTR(a1);
+            int tty_id = (int)a2;
+            if (tty_id < 1 || tty_id > 8) return (UINT64)-1;
+            if (!kernel_tty_is_authenticated(tty_id) &&
+                !app_allowed_before_login(path)) return (UINT64)-1;
+            return (UINT64)task_spawn_app_on_tty(path, tty_id);
+        }
+
+        case SYS_SET_TTY:
+            return (UINT64)kernel_switch_tty((int)a1);
+
+        case SYS_GET_CURRENT_TTY:
+            return (UINT64)g_current_tty;
+
+        case SYS_AUTHENTICATE:
+            return (UINT64)kernel_authenticate_user(
+                (const char *)USER_PTR(a1), (const char *)USER_PTR(a2));
+
+        case SYS_DESKTOP_READY: {
+            if (cur_task < 0 || cur_task >= MAX_TASKS ||
+                g_app_win_ids[cur_task] < 0) return (UINT64)-1;
+            GfxSurface *surface = gfx_get_surface(g_app_win_ids[cur_task]);
+            if (!surface || strcmp(surface->title, "Desktop") != 0 ||
+                surface->tty_id != VELO_DESKTOP_TTY ||
+                !kernel_tty_is_authenticated(VELO_DESKTOP_TTY))
+                return (UINT64)-1;
+            gfx_set_desktop_ready(1);
             return 0;
         }
 
         case SYS_DRAW_GRADIENT: {
             int win_id = (int)a1;
-            int rx = (int)(a2 >> 32);
-            int ry = (int)(a2 & 0xFFFFFFFF);
-            int rw = (int)(a3 >> 32);
-            int rh = (int)(a3 & 0xFFFFFFFF);
-            UINT32 top_col = (UINT32)(a4 >> 32);
-            UINT32 bot_col = (UINT32)(a4 & 0xFFFFFFFF);
-            wm_surface_draw_gradient(win_id, rx, ry, rw, rh, top_col, bot_col);
-            return 0;
-        }
+            int rx = (int)(a2 >> 32), ry = (int)(a2 & 0xFFFFFFFF);
+            int rw = (int)(a3 >> 32), rh = (int)(a3 & 0xFFFFFFFF);
+            UINT32 top_col = (UINT32)(a4 >> 32), bot_col = (UINT32)(a4 & 0xFFFFFFFF);
+            GfxSurface *s = gfx_get_surface(win_id);
+            if (!s || rh <= 0) return (UINT64)-1;
 
-        case SYS_DRAW_TEXT_COL: {
-            int win_id = (int)a1;
-            const char *text = (const char *)a2;
-            int tx = (int)a3;
-            int ty = (int)(a4 >> 32);
-            UINT32 col = (UINT32)(a4 & 0xFFFFFFFF);
-            wm_surface_draw_text(win_id, text, tx, ty, col);
+            int tr = (top_col >> 16) & 0xFF, tg = (top_col >> 8) & 0xFF, tb = top_col & 0xFF;
+            int br = (bot_col >> 16) & 0xFF, bg = (bot_col >> 8) & 0xFF, bb = bot_col & 0xFF;
+            int stride = SURF_PITCH;
+
+            for (int y = ry; y < ry + rh && y < s->height; y++) {
+                if (y < 0) continue;
+                int cr = tr + ((br - tr) * (y - ry)) / rh;
+                int cg = tg + ((bg - tg) * (y - ry)) / rh;
+                int cb = tb + ((bb - tb) * (y - ry)) / rh;
+                UINT32 col = ((UINT32)cr << 16) | ((UINT32)cg << 8) | (UINT32)cb;
+
+                for (int x = rx; x < rx + rw && x < s->width; x++) {
+                    if (x < 0) continue;
+                    s->surface[y * stride + x] = col;
+                }
+            }
             return 0;
         }
 
         case SYS_GET_WIN_SIZE: {
             int win_id = (int)a1;
-            Window *win = wm_get_window(win_id);
-            if (!win || win->is_closed) return 0;
-            int cw = win->is_maximized ? win->width : win->width - 12;
-            int ch = win->is_maximized ? win->height - 30 : win->height - 36;
-            return ((UINT64)cw << 32) | (UINT32)ch;
+            if (win_id < 0) {
+                return ((UINT64)gop_width << 32) | (UINT32)gop_height;
+            }
+            GfxSurface *s = gfx_get_surface(win_id);
+            if (!s || s->width <= 0 || s->height <= 0)
+                return ((UINT64)gop_width << 32) | (UINT32)gop_height;
+            return ((UINT64)s->width << 32) | (UINT32)s->height;
         }
 
         case SYS_GET_SYSINFO: {
-            VeloSysInfo *info = (VeloSysInfo *)a1;
+            VeloSysInfo *info = (VeloSysInfo *)USER_PTR(a1);
             if (!info) return (UINT64)-1;
-            __builtin_memcpy(info->cpu_brand, g_cpu_brand, sizeof(info->cpu_brand));
-            __builtin_memcpy(info->user_name, g_user_name_active, sizeof(info->user_name));
-            __builtin_memcpy(info->pc_name, g_pc_name_active, sizeof(info->pc_name));
+            memcpy(info->cpu_brand, g_cpu_brand, sizeof(info->cpu_brand));
+            memcpy(info->user_name, g_user_name_active, sizeof(info->user_name));
+            memcpy(info->pc_name, g_pc_name_active, sizeof(info->pc_name));
+            vfs_build_home_path(g_user_name_active, info->home_dir, sizeof(info->home_dir));
             info->total_ram_mb = g_total_ram_mb;
             return 0;
         }
 
-        case SYS_GET_DRIVE_INFO: {
-            int drive_idx = (int)a1;
-            VeloDriveInfo *dinfo = (VeloDriveInfo *)a2;
-            if (!dinfo) return (UINT64)-1;
+        case SYS_GET_DATETIME:
+            return kernel_get_datetime(
+                (VeloDateTime *)USER_PTR(a1), a2 != 0) ? 0 : (UINT64)-1;
 
-            int port_count = ahci_get_port_count();
-            int visible_idx = 0;
+        case SYS_TASK_SLEEP:
+            task_sleep((UINT32)a1);
+            return 0;
 
-            for (int p = 0; p < port_count; p++) {
-                AHCI_PORT_INFO *pinfo = ahci_get_port_info(p);
-                if (!pinfo || !pinfo->active || pinfo->is_hidden) continue;
+        case SYS_TASK_YIELD:
+            task_yield();
+            return 0;
 
-                if (visible_idx == drive_idx) {
-                    __builtin_memcpy(dinfo->model, pinfo->model, sizeof(dinfo->model));
-                    dinfo->label[0] = (char)('C' + visible_idx);
-                    dinfo->label[1] = ':';
-                    dinfo->label[2] = '\0';
-                    dinfo->total_bytes = (UINT64)pinfo->sector_count * 512ULL;
-                    dinfo->free_bytes = fat32_get_free_bytes(pinfo->port_addr);
-                    dinfo->is_removable = 0;
-                    return 0;
-                }
-                visible_idx++;
+        case SYS_DELETE_FILE:
+            return (UINT64)vfs_delete_file((const char *)USER_PTR(a1));
+
+        case SYS_COPY_FILE: {
+            static char cp_buf[65536];
+            int n = vfs_read_file((const char *)USER_PTR(a1), cp_buf, sizeof(cp_buf));
+            if (n >= 0) return (UINT64)vfs_write_file((const char *)USER_PTR(a2), cp_buf, (UINT32)n);
+            return (UINT64)-1;
+        }
+
+        case SYS_MOVE_FILE: {
+            static char mv_buf[65536];
+            int n = vfs_read_file((const char *)USER_PTR(a1), mv_buf, sizeof(mv_buf));
+            if (n >= 0) {
+                int written = vfs_write_file((const char *)USER_PTR(a2), mv_buf, (UINT32)n);
+                if (written != n) return (UINT64)-1;
+                return (UINT64)vfs_delete_file((const char *)USER_PTR(a1));
             }
             return (UINT64)-1;
         }
 
-        case SYS_SOCKET_OPEN: {
-            const char *host = (const char *)a1;
-            UINT16 port = (UINT16)a2;
-            int use_tls = (int)a3;
-            return (UINT64)net_socket_open(host, port, use_tls);
-        }
-
-        case SYS_SOCKET_SEND: {
-            int sock_id = (int)a1;
-            const void *data = (const void *)a2;
-            int len = (int)a3;
-            return (UINT64)net_socket_send(sock_id, data, len);
-        }
-
-        case SYS_SOCKET_RECV: {
-            int sock_id = (int)a1;
-            void *buf = (void *)a2;
-            int max_len = (int)a3;
-            return (UINT64)net_socket_recv(sock_id, buf, max_len);
-        }
-
-        case SYS_SOCKET_CLOSE: {
-            int sock_id = (int)a1;
-            net_socket_close(sock_id);
-            return 0;
-        }
-
-        case SYS_HTTP_GET: {
-            const char *url = (const char *)a1;
-            char *out_buf = (char *)a2;
-            int max_len = (int)a3;
-            if (!url || !out_buf || max_len <= 0) return 0;
-            return (UINT64)net_http_get(url, out_buf, max_len);
-        }
-
-        case SYS_HTTP_ASYNC_START: {
-            const char *url = (const char *)a1;
-            return (UINT64)net_http_async_start(url);
-        }
-
-        case SYS_HTTP_ASYNC_POLL: {
-            char *out_buf = (char *)a1;
-            int max_len = (int)a2;
-            int *out_status = (int *)a3;
-            int *out_bytes = (int *)a4;
-            return (UINT64)net_http_async_poll(out_buf, max_len, out_status, out_bytes);
-        }
-
-        case SYS_DNS_RESOLVE: {
-            const char *hostname = (const char *)a1;
-            return (UINT64)net_dns_resolve(hostname);
-        }
-
-        case SYS_TASK_SLEEP: {
-            UINT32 ticks = (UINT32)a1;
-            task_sleep(ticks);
-            return 0;
-        }
-
-        case SYS_TASK_YIELD: {
-            task_yield();
-            return 0;
-        }
-
-        case SYS_DELETE_FILE: {
-            const char *filename = (const char *)a1;
-            if (is_system_protected_path(filename)) return 0;
-            void *port = get_port_from_path(filename);
-            if (!port) return 0;
-            return (UINT64)fat32_delete_file(port, filename);
-        }
-
-        case SYS_COPY_FILE: {
-            const char *src = (const char *)a1;
-            const char *dst = (const char *)a2;
-            void *src_port = get_port_from_path(src);
-            void *dst_port = get_port_from_path(dst);
-            if (!src_port || !dst_port) return 0;
-            return (UINT64)fat32_copy_cross_port(src_port, src, dst_port, dst);
-        }
-
-        case SYS_MOVE_FILE: {
-            const char *src = (const char *)a1;
-            const char *dst = (const char *)a2;
-            if (is_system_protected_path(src)) return 0;
-            void *src_port = get_port_from_path(src);
-            void *dst_port = get_port_from_path(dst);
-            if (!src_port || !dst_port) return 0;
-
-            int bytes = fat32_read_file(src_port, src, g_app_buffer, sizeof(g_app_buffer));
-            if (bytes < 0) return 0;
-            fat32_delete_file(dst_port, dst);
-            if (!fat32_write_file(dst_port, dst, g_app_buffer, (UINT32)bytes)) return 0;
-            return (UINT64)fat32_delete_file(src_port, src);
-        }
-
-        case SYS_MKDIR: {
-            const char *path = (const char *)a1;
-            void *port = get_port_from_path(path);
-            if (!port) return 0;
-            return (UINT64)fat32_mkdir(port, path);
-        }
-
-        case SYS_RENAME_FILE: {
-            const char *old_path = (const char *)a1;
-            const char *new_name = (const char *)a2;
-            if (is_system_protected_path(old_path)) return 0;
-            void *port = get_port_from_path(old_path);
-            if (!port) return 0;
-            return (UINT64)fat32_rename_file(port, old_path, new_name);
-        }
+        case SYS_MKDIR:
+            return (UINT64)vfs_mkdir((const char *)USER_PTR(a1));
 
         case SYS_DRAW_ICON: {
             int win_id = (int)a1;
-            int icon_type = (int)a2;
-            int ix = (int)(a3 >> 32);
-            int iy = (int)(a3 & 0xFFFFFFFF);
+            int itype = (int)a2;
+            int ix = (int)(a3 >> 32), iy = (int)(a3 & 0xFFFFFFFF);
             int isz = (int)a4;
-            wm_surface_draw_icon(win_id, icon_type, ix, iy, isz);
+            GfxSurface *s = gfx_get_surface(win_id);
+            if (!s) return (UINT64)-1;
+            g_icon_surf = s;
+            if (itype == VELO_ICON_PC) render_icon_pc(ix, iy, isz, icon_pixel_setter);
+            else if (itype == VELO_ICON_FOLDER) render_svg_folder(ix, iy, isz, icon_pixel_setter);
+            else if (itype == VELO_ICON_DOC) render_svg_doc(ix, iy, isz, icon_pixel_setter);
+            else if (itype == VELO_ICON_APP) render_svg_app(ix, iy, isz, icon_pixel_setter);
+            g_icon_surf = NULL;
             return 0;
         }
 
-        case SYS_DRAW_BUTTON: {
-            int win_id = (int)a1;
-            int rx = (int)(a2 >> 32);
-            int ry = (int)(a2 & 0xFFFFFFFF);
-            int rw = (int)(a3 >> 32);
-            int rh = (int)(a3 & 0xFFFFFFFF);
-            const char *label = (const char *)a4;
-            wm_surface_draw_button(win_id, rx, ry, rw, rh, label);
+        case SYS_SWAP_BUFFERS: {
+            gfx_commit_master((const UINT32*)USER_PTR(a1));
             return 0;
         }
 
-        case SYS_DRAW_STORAGE_BAR: {
-            int win_id = (int)a1;
-            int rx = (int)(a2 >> 32);
-            int ry = (int)(a2 & 0xFFFFFFFF);
-            int rw = (int)a3;
-            int pct = (int)a4;
-            wm_surface_draw_storage_bar(win_id, rx, ry, rw, pct);
-            return 0;
-        }
+        case SYS_POLL_MOUSE: {
+            UserEvent *ev = (UserEvent *)USER_PTR(a1);
+            if (!ev) return 0;
+            mouse_update();
+            MouseState *m = mouse_get_state();
+            ev->x = m->x;
+            ev->y = m->y;
+            ev->scroll_x = m->scroll_z;
+            ev->scroll_y = 0;
+            ev->key = 0;
 
-        case SYS_DRAW_COMMAND_BAR: {
-            int win_id = (int)a1;
-            int ry = (int)a2;
-            int rw = (int)a3;
-            wm_surface_draw_command_bar(win_id, ry, rw);
-            return 0;
-        }
-
-        case SYS_DRAW_SIDEBAR_ITM: {
-            int win_id = (int)a1;
-            int ry = (int)(a2 >> 32);
-            int rw = (int)(a2 & 0xFFFFFFFF);
-            int is_sel = (int)a3;
-            const char *label = (const char *)a4;
-            wm_surface_draw_sidebar_item(win_id, ry, rw, label, is_sel);
-            return 0;
-        }
-
-        case SYS_DRAW_NAV_BTN: {
-            int win_id = (int)a1;
-            int rx = (int)(a2 >> 32);
-            int ry = (int)(a2 & 0xFFFFFFFF);
-            int en = (int)a3;
-            const char *sym = (const char *)a4;
-            wm_surface_draw_nav_btn(win_id, rx, ry, sym, en);
-            return 0;
-        }
-
-        case SYS_DRAW_ADDR_BAR: {
-            int win_id = (int)a1;
-            int rx = (int)(a2 >> 32);
-            int ry = (int)(a2 & 0xFFFFFFFF);
-            int rw = (int)a3;
-            const char *p = (const char *)a4;
-            wm_surface_draw_addressbar(win_id, rx, ry, rw, p);
-            return 0;
-        }
-
-        case SYS_DRAW_SEARCHBOX: {
-            int win_id = (int)a1;
-            int rx = (int)(a2 >> 32);
-            int ry = (int)(a2 & 0xFFFFFFFF);
-            int rw = (int)(a3 >> 32);
-            int cpos = (int)(a3 & 0xFFFF);
-            int foc = (int)((a3 >> 16) & 1);
-            const char *q = (const char *)a4;
-            wm_surface_draw_searchbox(win_id, rx, ry, rw, q, cpos, foc);
-            return 0;
-        }
-
-        case SYS_DRAW_DIALOG: {
-            int win_id = (int)a1;
-            int rx = (int)(a2 >> 32);
-            int ry = (int)(a2 & 0xFFFFFFFF);
-            int rw = (int)(a3 >> 32);
-            int rh = (int)(a3 & 0xFFFFFFFF);
-            const char *title = (const char *)a4;
-            wm_surface_draw_modal_dialog(win_id, rx, ry, rw, rh, title);
-            return 0;
-        }
-
-        case SYS_SET_CURSOR: {
-            int ctype = (int)a1;
-            mouse_set_cursor(ctype);
-            return 0;
-        }
-
-        case SYS_FLUSH_GUI_MAP: {
-            int win_id = (int)a1;
-            VeloDrawCommand *cmds = (VeloDrawCommand*)a2;
-            int cmd_count = (int)a3;
-
-            if (!cmds || cmd_count <= 0 || cmd_count > 1024) return (UINT64)-1;
-            Window *win = wm_get_window(win_id);
-            if (!win || win->is_closed) return (UINT64)-1;
-
-            for (int i = 0; i < cmd_count; i++) {
-                switch (cmds[i].type) {
-                    case 1:
-                        wm_surface_draw_rect(win_id, cmds[i].x, cmds[i].y, cmds[i].w, cmds[i].h, cmds[i].color);
-                        break;
-                    case 2:
-                        wm_surface_draw_text(win_id, cmds[i].text, cmds[i].x, cmds[i].y, cmds[i].color);
-                        break;
-                    case 3:
-                        wm_surface_draw_icon(win_id, (int)cmds[i].w, cmds[i].x, cmds[i].y, cmds[i].h);
-                        break;
-                }
+            if (m->left_clicked) {
+                ev->type = VELO_EV_CLICK;
+                m->left_clicked = 0;
+                return 1;
             }
-            wm_mark_all_dirty();
+            if (m->right_clicked) {
+                ev->type = VELO_EV_CLICK;
+                ev->key = 1; // right click flag
+                m->right_clicked = 0;
+                return 1;
+            }
+            if (m->scroll_z != 0) {
+                ev->type = VELO_EV_SCROLL;
+                return 1;
+            }
             return 0;
         }
 
-        case SYS_KILL_TASK: {
-            int pid = (int)a1;
-            if (pid == 0xEA) {
-                extern void intro_trigger_easter_egg(int return_tty);
-                intro_trigger_easter_egg(1);
+        case SYS_POLL_KEYBOARD:
+            return (UINT64)poll_keyboard_ascii();
+
+        case SYS_open: {
+            const char *path = (const char *)USER_PTR(a1);
+            vfs_node_t *node = vfs_resolve_path(path);
+            if (!node && ((int)a2 & 0x40)) {
+                if (vfs_write_file(path, NULL, 0) < 0) return (UINT64)-1;
+                node = vfs_resolve_path(path);
+            }
+            if (!node) return (UINT64)-1;
+            return (UINT64)alloc_fd(node, (int)a2);
+        }
+
+        case SYS_close: {
+            int fd = (int)a1;
+            if (fd >= 3 && fd < MAX_FDS) {
+                g_fd_table[fd].in_use = 0;
                 return 0;
             }
-            if (pid <= 0) return (UINT64)-2;
+            return (UINT64)-1;
+        }
 
-            if (pid == 1) {
-                extern int g_desktop_alive;
-                extern int g_current_tty;
-                extern void kshell_start(int tty_num);
-                extern void kshell_mark_dirty(void);
-                extern void kshell_tick_frame(int tty_num);
-
-                g_desktop_alive = 0;
-
-                for (int w = 0; w < MAX_TASKS; w++) {
-                    if (g_app_win_ids[w] >= 0) {
-                        wm_close_window(g_app_win_ids[w]);
-                        g_app_win_ids[w] = -1;
-                    }
-                }
-                wm_mark_all_dirty();
-
-                kshell_start(g_current_tty);
-                kshell_mark_dirty();
-                kshell_tick_frame(g_current_tty);
-
-                return 0;
+        case SYS_lseek: {
+            int fd = (int)a1;
+            if (fd >= 3 && fd < MAX_FDS && g_fd_table[fd].in_use) {
+                if (a3 == 0) g_fd_table[fd].offset = a2;
+                else if (a3 == 1) g_fd_table[fd].offset += a2;
+                return g_fd_table[fd].offset;
             }
+            return (UINT64)-1;
+        }
 
-            if (pid >= MAX_TASKS) return (UINT64)-1;
-            if (g_tasks[pid].state == TASK_UNUSED || g_tasks[pid].state == TASK_DEAD) {
+        case SYS_stat: {
+            struct stat *st = (struct stat *)USER_PTR(a2);
+            vfs_node_t *n = vfs_resolve_path((const char *)USER_PTR(a1));
+            if (!st || !n) return (UINT64)-1;
+            memset(st, 0, sizeof(struct stat));
+            st->st_ino = n->inode;
+            st->st_size = n->size;
+            st->st_mode = n->mode;
+            return 0;
+        }
+
+        case SYS_uname: {
+            struct utsname *u = (struct utsname *)a1;
+            if (!u) return (UINT64)-1;
+            strncpy(u->sysname, "Linux", 64);
+            strncpy(u->nodename, g_pc_name_active, 64);
+            strncpy(u->release, "6.6.0-velo", 64);
+            strncpy(u->version, "#1 SMP PREEMPT 2026", 64);
+            strncpy(u->machine, "x86_64", 64);
+            return 0;
+        }
+
+        case SYS_getpid:
+            return (UINT64)cur_task;
+
+        case SYS_GET_DRIVE_INFO: {
+            int drive_idx = (int)a1;
+            VeloDriveInfo *dinfo = (VeloDriveInfo *)a2;
+            AHCI_PORT_INFO *info = drive_idx == 0
+                ? get_drive_info_for_port(ahci_get_boot_port())
+                : (drive_idx > 0 ? get_install_target(drive_idx - 1) : NULL);
+            if (!dinfo || !info) return (UINT64)-1;
+
+            memset(dinfo, 0, sizeof(*dinfo));
+            strncpy(dinfo->model, info->model, sizeof(dinfo->model) - 1);
+            static const char *labels[] = { "Disk 1", "Disk 2", "Disk 3", "Disk 4" };
+            const char *label = drive_idx == 0 ? "System" :
+                                (drive_idx <= 4 ? labels[drive_idx - 1] : "Disk");
+            strncpy(dinfo->label, label, sizeof(dinfo->label) - 1);
+            dinfo->total_bytes = info->sector_count * 512ULL;
+            dinfo->free_bytes = drive_idx == 0 ? vfs_get_free_bytes("/")
+                                                : dinfo->total_bytes;
+            if (dinfo->free_bytes > dinfo->total_bytes)
+                dinfo->free_bytes = dinfo->total_bytes;
+            dinfo->is_removable = 0;
+            return 0;
+        }
+
+        case SYS_CLONE_DISK: {
+            UINT32 start_sec = (UINT32)a1;
+            UINT32 count_sec = (UINT32)a2;
+            int target_drive = (int)a3;
+
+            AHCI_PORT_INFO *target_info = get_install_target(target_drive);
+            void *src_port = ahci_get_boot_port();
+            AHCI_PORT_INFO *source_info = get_drive_info_for_port(src_port);
+            if (!source_info || !target_info || !target_info->sector_count ||
+                !count_sec ||
+                (UINT64)start_sec + count_sec > source_info->sector_count ||
+                (UINT64)start_sec + count_sec > target_info->sector_count) {
                 return (UINT64)-1;
             }
+            void *dst_port = target_info->port_addr;
+            if (src_port == dst_port) return (UINT64)-1;
 
-            if (g_app_win_ids[pid] >= 0) {
-                wm_close_window(g_app_win_ids[pid]);
-                g_app_win_ids[pid] = -1;
-            }
+            __asm__ volatile("sti");
 
-            g_tasks[pid].state = TASK_DEAD;
-            wm_mark_all_dirty();
-            return 0;
-        }
+            static UINT8 chunk[65536] __attribute__((aligned(4096)));
+            UINT32 copied = 0;
 
-        case SYS_SYSTEM_REBOOT: {
-            outb_io(0x64, 0xFE);
-            outb_io(0xCF9, 0x06);
-            while (1) { __asm__ volatile("cli; hlt"); }
-            return 0;
-        }
-
-        case SYS_SYSTEM_SHUTDOWN: {
-            outw_io(0x604, 0x2000);
-            outw_io(0xB004, 0x2000);
-            outw_io(0x4004, 0x3400);
-            while (1) { __asm__ volatile("cli; hlt"); }
-            return 0;
-        }
-
-        case SYS_GET_TASKS: {
-            VeloTaskInfo *user_tasks = (VeloTaskInfo *)a1;
-            int max_cnt = (int)a2;
-            if (!user_tasks || max_cnt <= 0) return 0;
-
-            int count = 0;
-            for (int i = 0; i < MAX_TASKS && count < max_cnt; i++) {
-                if (g_tasks[i].state != TASK_UNUSED && g_tasks[i].state != TASK_DEAD) {
-                    user_tasks[count].pid = g_tasks[i].id;
-                    user_tasks[count].state = g_tasks[i].state;
-                    __builtin_memcpy(user_tasks[count].name, g_tasks[i].name, 32);
-                    user_tasks[count].cpu_ticks = g_tasks[i].ticks_run;
-                    user_tasks[count].is_user = g_tasks[i].is_user;
-                    count++;
+            while (copied < count_sec) {
+                UINT32 batch = (count_sec - copied > 128) ? 128 : (count_sec - copied);
+                if (!read_sata_sector(src_port, start_sec + copied, 0, batch, chunk)) {
+                    return (UINT64)-1;
                 }
+                if (!write_sata_sector(dst_port, start_sec + copied, 0, batch, chunk)) {
+                    return (UINT64)-1;
+                }
+                copied += batch;
+                task_yield();
             }
-            return (UINT64)count;
+
+            return (UINT64)copied;
         }
+
+        case SYS_FINALIZE_SETUP: {
+            SystemConfig *ucfg = (SystemConfig *)USER_PTR(a1);
+            UINT32 sz = (UINT32)a2;
+            if (!ucfg || sz < sizeof(SystemConfig)) return (UINT64)-1;
+
+            SystemConfig cfg;
+            __builtin_memcpy(&cfg, ucfg, sizeof(SystemConfig));
+            cfg.username[sizeof(cfg.username) - 1] = '\0';
+            cfg.password[sizeof(cfg.password) - 1] = '\0';
+            cfg.pcname[sizeof(cfg.pcname) - 1] = '\0';
+            cfg.password_hash[sizeof(cfg.password_hash) - 1] = '\0';
+            cfg.setup_completed = 1;
+            if (cfg.magic[0] != 'V') {
+                __builtin_memcpy(cfg.magic, "VELO_CFG", 8);
+            }
+            if (!cfg.username[0] || !cfg.password[0]) return (UINT64)-5;
+            velo_password_hash(cfg.username, cfg.password, cfg.password_hash);
+            __builtin_memset(cfg.password, 0, sizeof(cfg.password));
+
+            vfs_node_t *cfg_node = vfs_resolve_path("/etc/velo.conf");
+            if (!cfg_node || !cfg_node->device) return (UINT64)-2;
+            int written = vfs_write_file("/etc/velo.conf", &cfg, sizeof(SystemConfig));
+            if (written != (int)sizeof(SystemConfig)) return (UINT64)-3;
+
+            SystemConfig verify;
+            if (vfs_read_file("/etc/velo.conf", &verify, sizeof(verify)) !=
+                    (int)sizeof(verify) ||
+                __builtin_memcmp(&verify, &cfg, sizeof(cfg)) != 0) {
+                return (UINT64)-4;
+            }
+
+            strncpy(g_user_name_active, cfg.username, 31);
+            g_user_name_active[31] = '\0';
+            strncpy(g_pc_name_active, cfg.pcname, 31);
+            g_pc_name_active[31] = '\0';
+            kernel_set_system_config(&cfg);
+            keyboard_set_layout(cfg.lang);
+            char hostname[48];
+            UINT32 hostname_len = 0;
+            while (cfg.pcname[hostname_len] && hostname_len < sizeof(hostname) - 2) {
+                hostname[hostname_len] = cfg.pcname[hostname_len];
+                hostname_len++;
+            }
+            hostname[hostname_len++] = '\n';
+            hostname[hostname_len] = '\0';
+            if (vfs_write_file("/etc/hostname", hostname, hostname_len) !=
+                (int)hostname_len) {
+                return (UINT64)-6;
+            }
+            vfs_setup_fhs_tree(g_user_name_active);
+            g_has_config_global = 1;
+            return 0;
+        }
+
+        case SYS_SOCKET_OPEN:
+            return (UINT64)net_socket_open((const char *)a1, (UINT16)a2, (int)a3);
+        case SYS_SOCKET_SEND:
+            return (UINT64)net_socket_send((int)a1, (const void *)a2, (int)a3);
+        case SYS_SOCKET_RECV:
+            return (UINT64)net_socket_recv((int)a1, (void *)a2, (int)a3);
+        case SYS_SOCKET_CLOSE:
+            net_socket_close((int)a1);
+            return 0;
+        case SYS_HTTP_GET:
+            return (UINT64)net_http_get((const char *)a1, (char *)a2, (int)a3);
+        case SYS_DNS_RESOLVE:
+            return (UINT64)net_dns_resolve((const char *)a1);
+
+        case SYS_DYNAMIC_LOAD: {
+            const char *path = (const char *)USER_PTR(a1);
+            const char *lib_name = (const char *)USER_PTR(a2);
+            if (!path || !lib_name) return (UINT64)-1;
+            return (UINT64)loader_load_library(path, lib_name);
+        }
+        case SYS_DYNAMIC_UNLOAD: {
+            const char *lib_name = (const char *)USER_PTR(a1);
+            if (!lib_name) return (UINT64)-1;
+            return (UINT64)loader_unload_library(lib_name);
+        }
+        case SYS_DYNAMIC_SYMBOL: {
+            const char *symbol_name = (const char *)USER_PTR(a1);
+            if (!symbol_name) return (UINT64)0;
+            return (UINT64)(UINTN)loader_resolve_symbol(symbol_name);
+        }
+
+        case SYS_WM_DISPATCH_EVENT: {
+            UserEvent *ev = (UserEvent *)USER_PTR(a1);
+            if (!ev) return (UINT64)-1;
+            // Dispatch event to the active surface
+            if (g_active_win >= 0) {
+                gfx_push_event(g_active_win, ev);
+            }
+            return 0;
+        }
+        case SYS_SYSTEM_REBOOT:
+            for (UINT32 i = 0; i < 100000; i++) {
+                UINT8 status;
+                __asm__ volatile("inb %1, %0" : "=a"(status) : "Nd"((UINT16)0x64));
+                if (!(status & 0x02)) break;
+            }
+            __asm__ volatile("outb %0, %1" : : "a"((UINT8)0xFE), "Nd"((UINT16)0x64));
+            while (1) { __asm__ volatile("cli; hlt"); }
+            return 0;
+
+        case SYS_SYSTEM_SHUTDOWN:
+            __asm__ volatile("outw %0, %1" : : "a"((unsigned short)0x2000), "Nd"((unsigned short)0x604));
+            while (1) { __asm__ volatile("cli; hlt"); }
+            return 0;
     }
+
     return (UINT64)-1;
 }
 
-void init_ring3_and_syscalls(void) {
-    enable_user_paging();
-    g_heap_offset = 0;
-    for (int i = 0; i < MAX_TASKS; i++) g_app_win_ids[i] = -1;
-}
-
-static int find_and_read_app(void *port, const char *filename) {
-    if (fat32_read_file(port, filename, g_app_buffer, sizeof(g_app_buffer)) > 0) return 1;
+static int find_and_read_app(const char *filename) {
+    int n = vfs_read_file(filename, g_app_buffer, sizeof(g_app_buffer));
+    if (n > 0) return n;
 
     char path_buf[160];
-    const char *prefixes[] = {
-        "/", "/bin/", "/apps/", "/Programs/", "/Program Files/",
-        "C:/", "C:/bin/", "C:/apps/", "C:/Programs/", "C:/Program Files/"
-    };
-    int num_prefixes = (int)(sizeof(prefixes) / sizeof(prefixes[0]));
-    for (int i = 0; i < num_prefixes; i++) {
-        kstr_concat(path_buf, prefixes[i], filename, sizeof(path_buf));
-        if (fat32_read_file(port, path_buf, g_app_buffer, sizeof(g_app_buffer)) > 0) return 1;
-    }
+    const char *prefixes[] = { "/bin/", "/usr/bin/", "/apps/", "/" };
+    for (int i = 0; i < 4; i++) {
+        int pos = 0;
+        const char *p = prefixes[i];
+        while (*p && pos < 150) path_buf[pos++] = *p++;
+        const char *f = filename;
+        while (*f && pos < 159) path_buf[pos++] = *f++;
+        path_buf[pos] = '\0';
 
-    const char *parent_dirs[] = { "/apps", "C:/apps", "/Programs", "C:/Programs" };
-    int num_parents = (int)(sizeof(parent_dirs) / sizeof(parent_dirs[0]));
-    VeloDirEntry subdirs[32];
-    for (int p = 0; p < num_parents; p++) {
-        int count = fat32_list_dir(port, parent_dirs[p], subdirs, 32);
-        for (int d = 0; d < count; d++) {
-            if (subdirs[d].is_dir && subdirs[d].name[0] != '.') {
-                int pos = 0;
-                const char *pd = parent_dirs[p];
-                while (*pd) path_buf[pos++] = *pd++;
-                path_buf[pos++] = '/';
-                const char *sd = subdirs[d].name;
-                while (*sd) path_buf[pos++] = *sd++;
-                path_buf[pos++] = '/';
-                const char *fn = filename;
-                while (*fn && pos < 159) path_buf[pos++] = *fn++;
-                path_buf[pos] = '\0';
-
-                if (fat32_read_file(port, path_buf, g_app_buffer, sizeof(g_app_buffer)) > 0) return 1;
-
-                pos = 0;
-                pd = parent_dirs[p];
-                while (*pd) path_buf[pos++] = *pd++;
-                path_buf[pos++] = '/';
-                sd = subdirs[d].name;
-                while (*sd) path_buf[pos++] = *sd++;
-                path_buf[pos++] = '/';
-                sd = subdirs[d].name;
-                while (*sd && pos < 150) path_buf[pos++] = *sd++;
-                path_buf[pos++] = '.'; path_buf[pos++] = 'b'; path_buf[pos++] = 'i'; path_buf[pos++] = 'n';
-                path_buf[pos] = '\0';
-                if (fat32_read_file(port, path_buf, g_app_buffer, sizeof(g_app_buffer)) > 0) return 1;
-
-                path_buf[pos - 3] = 'B'; path_buf[pos - 2] = 'I'; path_buf[pos - 1] = 'N';
-                if (fat32_read_file(port, path_buf, g_app_buffer, sizeof(g_app_buffer)) > 0) return 1;
-            }
-        }
+        n = vfs_read_file(path_buf, g_app_buffer, sizeof(g_app_buffer));
+        if (n > 0) return n;
     }
     return 0;
 }
 
 int load_and_run_app(const char *filename) {
     if (!filename) return 0;
-    int port_count = ahci_get_port_count();
-    int found = 0;
+    int file_size = find_and_read_app(filename);
+    if (file_size <= 0) {
+        klog("[LOADER] App-Datei nicht lesbar: ");
+        klog(filename);
+        klog("\n");
+        return 0;
+    }
 
-    for (int p = 0; p < port_count; p++) {
-        AHCI_PORT_INFO *info = ahci_get_port_info(p);
-        if (!info || !info->active || info->is_hidden) continue;
+    Elf64_Ehdr *ehdr = (Elf64_Ehdr *)g_app_buffer;
+    if (ehdr->e_ident[0] != 0x7F || ehdr->e_ident[1] != 'E' ||
+        ehdr->e_ident[2] != 'L' || ehdr->e_ident[3] != 'F') {
+        klog("[LOADER] Ungueltiges ELF: ");
+        klog(filename);
+        klog("\n");
+        return 0;
+    }
 
-        if (find_and_read_app(info->port_addr, filename)) {
-            found = 1;
+    int slot = -1;
+    for (int i = 1; i < MAX_TASKS; i++) {
+        if (g_tasks[i].state == TASK_UNUSED || g_tasks[i].state == TASK_DEAD) {
+            slot = i;
             break;
         }
     }
+    if (slot == -1) {
+        klog("[LOADER] Keine freien Task-Slots fuer ");
+        klog(filename);
+        klog("\n");
+        return 0;
+    }
 
-    if (!found) return 0;
+    UINT64 *app_pml4 = vmm_create_address_space();
+    if (!app_pml4) {
+        klog("[LOADER] Kein Adressraum fuer ");
+        klog(filename);
+        klog("\n");
+        return 0;
+    }
 
-    if (g_app_buffer[0] == 0x7F && g_app_buffer[1] == 'E' && 
-        g_app_buffer[2] == 'L' && g_app_buffer[3] == 'F') {
-        
-        Elf64_Ehdr *ehdr = (Elf64_Ehdr *)g_app_buffer;
+    loader_load_library("/usr/lib/libvelo.so", "libvelo.so");
+    loader_map_all_to_pml4(app_pml4);
 
-        int slot = -1;
-        for (int i = 1; i < MAX_TASKS; i++) {
-            if (g_tasks[i].state == TASK_UNUSED || g_tasks[i].state == TASK_DEAD) {
-                slot = i;
-                break;
+    UINT8 *exec_dest = g_app_exec_memory[slot];
+    memset(exec_dest, 0, sizeof(g_app_exec_memory[slot]));
+    UINT64 base_addr = (UINT64)(UINTN)exec_dest;
+
+    Elf64_Phdr *phdrs = (Elf64_Phdr *)(g_app_buffer + ehdr->e_phoff);
+    for (int i = 0; i < ehdr->e_phnum; i++) {
+        if (phdrs[i].p_type == 1) { // PT_LOAD
+            if (phdrs[i].p_vaddr + phdrs[i].p_filesz <= sizeof(g_app_exec_memory[slot])) {
+                memcpy(exec_dest + phdrs[i].p_vaddr,
+                       g_app_buffer + phdrs[i].p_offset,
+                       phdrs[i].p_filesz);
             }
-        }
-        if (slot == -1) return 0;
-
-        UINT64 *app_pml4 = vmm_create_address_space();
-        if (!app_pml4) return 0;
-
-        UINT8 *exec_dest = g_app_exec_memory[slot];
-        __builtin_memset(exec_dest, 0, sizeof(g_app_exec_memory[slot]));
-
-        Elf64_Phdr *phdrs = (Elf64_Phdr *)(g_app_buffer + ehdr->e_phoff);
-        for (int i = 0; i < ehdr->e_phnum; i++) {
-            if (phdrs[i].p_type == 1) {
-                if (phdrs[i].p_vaddr + phdrs[i].p_filesz <= sizeof(g_app_exec_memory[slot])) {
-                    __builtin_memcpy(exec_dest + phdrs[i].p_vaddr, 
-                                     g_app_buffer + phdrs[i].p_offset, 
-                                     phdrs[i].p_filesz);
-                }
-                if (phdrs[i].p_memsz > phdrs[i].p_filesz) {
-                    UINTN bss_start = (UINTN)(phdrs[i].p_vaddr + phdrs[i].p_filesz);
-                    UINTN bss_size = (UINTN)(phdrs[i].p_memsz - phdrs[i].p_filesz);
-                    if (bss_start + bss_size <= sizeof(g_app_exec_memory[slot])) {
-                        __builtin_memset(exec_dest + bss_start, 0, bss_size);
-                    }
-                }
-
-                UINT64 virt_start = (UINT64)(UINTN)(exec_dest + phdrs[i].p_vaddr) & ~0xFFFULL;
-                UINT64 virt_end = (UINT64)(UINTN)(exec_dest + phdrs[i].p_vaddr + phdrs[i].p_memsz + 4095) & ~0xFFFULL;
-                for (UINT64 va = virt_start; va < virt_end; va += PAGE_SIZE) {
-                    vmm_map_page(app_pml4, va, va, PAGE_WRITABLE | PAGE_USER);
+            if (phdrs[i].p_memsz > phdrs[i].p_filesz) {
+                size_t bss_start = (size_t)(phdrs[i].p_vaddr + phdrs[i].p_filesz);
+                size_t bss_size  = (size_t)(phdrs[i].p_memsz - phdrs[i].p_filesz);
+                if (bss_start + bss_size <= sizeof(g_app_exec_memory[slot])) {
+                    memset(exec_dest + bss_start, 0, bss_size);
                 }
             }
+
+            UINT64 virt_start = (base_addr + phdrs[i].p_vaddr) & ~0xFFFULL;
+            UINT64 virt_end   = (base_addr + phdrs[i].p_vaddr + phdrs[i].p_memsz + 4095) & ~0xFFFULL;
+            for (UINT64 va = virt_start; va < virt_end; va += PAGE_SIZE) {
+                vmm_map_page(app_pml4, va, va, PAGE_WRITABLE | PAGE_USER);
+            }
         }
+    }
 
-        UINT64 base_addr = (UINT64)(UINTN)exec_dest;
+    if (ehdr->e_shoff != 0 && ehdr->e_shnum > 0) {
+        Elf64_Shdr *shdrs = (Elf64_Shdr *)(g_app_buffer + ehdr->e_shoff);
 
-        if (ehdr->e_shoff != 0 && ehdr->e_shnum > 0) {
-            Elf64_Shdr *shdrs = (Elf64_Shdr *)(g_app_buffer + ehdr->e_shoff);
-            for (int s = 0; s < ehdr->e_shnum; s++) {
-                if (shdrs[s].sh_type == 4) {
-                    Elf64_Rela *relas = (Elf64_Rela *)(g_app_buffer + shdrs[s].sh_offset);
-                    UINTN num_relas = shdrs[s].sh_size / sizeof(Elf64_Rela);
+        for (int s = 0; s < ehdr->e_shnum; s++) {
+            if (shdrs[s].sh_type == 4) { // SHT_RELA
+                Elf64_Rela *relas = (Elf64_Rela *)(g_app_buffer + shdrs[s].sh_offset);
+                size_t num_relas = shdrs[s].sh_size / sizeof(Elf64_Rela);
 
-                    Elf64_Sym *symtab = NULL;
-                    if (shdrs[s].sh_link < ehdr->e_shnum) {
-                        symtab = (Elf64_Sym *)(g_app_buffer + shdrs[shdrs[s].sh_link].sh_offset);
-                    }
+                Elf64_Shdr *symtab_hdr = (shdrs[s].sh_link < ehdr->e_shnum) ? &shdrs[shdrs[s].sh_link] : NULL;
+                VeloElf64_Sym *symtab  = symtab_hdr ? (VeloElf64_Sym *)(g_app_buffer + symtab_hdr->sh_offset) : NULL;
+                Elf64_Shdr *strtab_hdr = (symtab_hdr && symtab_hdr->sh_link < ehdr->e_shnum) ? &shdrs[symtab_hdr->sh_link] : NULL;
+                char *strtab           = strtab_hdr ? (char *)(g_app_buffer + strtab_hdr->sh_offset) : NULL;
 
-                    for (UINTN r = 0; r < num_relas; r++) {
-                        UINT32 type = (UINT32)(relas[r].r_info & 0xFFFFFFFF);
-                        UINT32 sym_idx = (UINT32)(relas[r].r_info >> 32);
-                        UINT64 offset = relas[r].r_offset;
+                for (size_t r = 0; r < num_relas; r++) {
+                    UINT32 type    = (UINT32)(relas[r].r_info & 0xFFFFFFFF);
+                    UINT32 sym_idx = (UINT32)(relas[r].r_info >> 32);
+                    UINT64 offset  = relas[r].r_offset;
 
-                        UINT64 sym_val = 0;
-                        if (symtab && sym_idx > 0) {
-                            sym_val = symtab[sym_idx].st_value;
-                        }
+                    if (offset + sizeof(UINT64) <= sizeof(g_app_exec_memory[slot])) {
+                        UINT64 *target = (UINT64*)(exec_dest + offset);
 
-                        if (offset + sizeof(UINT64) <= sizeof(g_app_exec_memory[slot])) {
-                            UINT64 *target = (UINT64*)(exec_dest + offset);
-                            if (type == 8) {
-                                *target = base_addr + (UINT64)relas[r].r_addend;
-                            } else if (type == 1 || type == 6 || type == 7) {
-                                *target = base_addr + sym_val + (UINT64)relas[r].r_addend;
+                        if (type == 8) { // R_X86_64_RELATIVE
+                            *target = base_addr + (UINT64)relas[r].r_addend;
+                        } else if ((type == 7 || type == 6 || type == 1) && symtab && strtab) {
+                            const char *sym_name = strtab + symtab[sym_idx].st_name;
+                            void *sym_addr = loader_resolve_symbol(sym_name);
+                            if (sym_addr) {
+                                *target = (UINT64)(UINTN)sym_addr + (UINT64)relas[r].r_addend;
                             }
                         }
                     }
                 }
             }
         }
-
-        UINT64 stack_bottom = (UINT64)(UINTN)g_task_user_stacks[slot];
-        for (UINT64 va = stack_bottom; va < stack_bottom + TASK_STACK_SIZE; va += PAGE_SIZE) {
-            vmm_map_page(app_pml4, va, va, PAGE_WRITABLE | PAGE_USER);
-        }
-
-        UINT64 entry_point = (UINT64)(UINTN)(exec_dest + ehdr->e_entry);
-        UINT64 heap_start = 0x20000000ULL;
-        UINT64 heap_max   = 0x40000000ULL;
-
-        return task_create_user(filename, entry_point, app_pml4, heap_start, heap_max);
     }
 
-    return 0;
+    UINT64 stack_bottom = (UINT64)(UINTN)g_task_user_stacks[slot];
+    for (UINT64 va = stack_bottom; va < stack_bottom + TASK_STACK_SIZE; va += PAGE_SIZE) {
+        vmm_map_page(app_pml4, va, va, PAGE_WRITABLE | PAGE_USER);
+    }
+
+    UINT64 entry_point = base_addr + ehdr->e_entry;
+    int task_id = task_create_user(filename, entry_point, app_pml4,
+                                   0x20000000ULL, 0x40000000ULL);
+    if (task_id < 0) {
+        klog("[LOADER] User-Task konnte nicht angelegt werden: ");
+        klog(filename);
+        klog("\n");
+    }
+    return task_id;
 }

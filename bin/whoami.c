@@ -7,7 +7,7 @@ int main(int argc, char **argv) {
     if (velo_get_sysinfo(&info) == 0 && info.user_name[0]) {
         printf("%s\n", info.user_name);
     } else {
-        printf("user\n");
+        printf("admin\n");
     }
     return 0;
 }

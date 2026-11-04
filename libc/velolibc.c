@@ -8,27 +8,86 @@
 extern int main(int argc, char **argv);
 
 // ====================================================
-// STANDARD I/O STREAMS & RAM BUFFER
+// LOW-LEVEL GRAFIK PRIMITIVES (FÜR ALLE GUI APPS)
 // ====================================================
-static char _stdout_buf = 0;
-static char _stderr_buf = 0;
-static char _stdin_buf = 0;
-void *stdout = (void*)&_stdout_buf;
-void *stderr = (void*)&_stderr_buf;
-void *stdin  = (void*)&_stdin_buf;
+void velo_draw_rect_col(int win_id, int x, int y, int w, int h, UINT32 col) {
+    UINT64 p1 = ((UINT64)x << 32) | (UINT32)y;
+    UINT64 p2 = ((UINT64)w << 32) | (UINT32)h;
+    velo_syscall(SYS_DRAW_RECT_COL, (UINT64)win_id, p1, p2, (UINT64)col);
+}
+
+void velo_draw_gradient(int win_id, int x, int y, int w, int h, UINT32 top_col, UINT32 bot_col) {
+    UINT64 p1 = ((UINT64)x << 32) | (UINT32)y;
+    UINT64 p2 = ((UINT64)w << 32) | (UINT32)h;
+    UINT64 cols = ((UINT64)top_col << 32) | (UINT32)bot_col;
+    velo_syscall(SYS_DRAW_GRADIENT, (UINT64)win_id, p1, p2, cols);
+}
+
+void velo_draw_text_col(int win_id, const char *text, int x, int y, UINT32 col) {
+    UINT64 p_col = ((UINT64)y << 32) | (UINT32)col;
+    velo_syscall(SYS_DRAW_TEXT_COL, (UINT64)win_id, (UINT64)text, (UINT64)x, p_col);
+}
+
+void velo_draw_rect(int win_id, int x, int y, int w, int h) {
+    velo_draw_rect_col(win_id, x, y, w, h, 0x0093C5FD);
+}
+
+void velo_draw_text(int win_id, const char *text, int x, int y) {
+    velo_draw_text_col(win_id, text, x, y, 0x00FFFFFF);
+}
+
+int velo_create_window(const char *title, int w, int h) {
+    return (int)velo_syscall(SYS_CREATE_WINDOW, (UINT64)title, (UINT64)w, (UINT64)h, 0);
+}
+
+void velo_clear_window(int win_id) {
+    velo_syscall(SYS_CLEAR_WINDOW, (UINT64)win_id, 0, 0, 0);
+}
+
+void velo_mark_dirty(void) {
+    velo_syscall(SYS_MARK_DIRTY, 0, 0, 0, 0);
+}
+
+void velo_sleep(UINT32 ticks) {
+    velo_syscall(SYS_TASK_SLEEP, (UINT64)ticks, 0, 0, 0);
+}
+
+void velo_yield(void) {
+    velo_syscall(SYS_TASK_YIELD, 0, 0, 0, 0);
+}
+
+// ====================================================
+// STANDARD I/O FILE STRUKTUREN & FILE DESKRIPTOREN
+// ====================================================
+#define MAX_OPEN_FILES 16
+
+typedef struct VeloFile {
+    int fd;
+    char path[128];
+    UINT32 offset;
+    UINT32 size;
+    int is_eof;
+    int mode; // 1 = read, 2 = write, 3 = append
+} VeloFile;
+
+static VeloFile g_file_pool[MAX_OPEN_FILES];
+
+static char _stdout_dummy = 1;
+static char _stderr_dummy = 2;
+static char _stdin_dummy  = 0;
+void *stdout = (void*)&_stdout_dummy;
+void *stderr = (void*)&_stderr_dummy;
+void *stdin  = (void*)&_stdin_dummy;
 
 static char g_stdout_ram_buf[32768];
 static size_t g_stdout_ram_pos = 0;
 
 static void flush_stdout_to_disk(void) {
     if (g_stdout_ram_pos == 0) return;
-    int ok = velo_write_file("/VeloOS/System32/STDOUT.DAT", g_stdout_ram_buf, (UINT32)g_stdout_ram_pos);
-    if (!ok) {
-        velo_write_file("/STDOUT.DAT", g_stdout_ram_buf, (UINT32)g_stdout_ram_pos);
-    }
+    velo_write_file("/tmp/stdout.dat", g_stdout_ram_buf, (UINT32)g_stdout_ram_pos);
 }
 
-// ELF Konstruktor-Array fuer C++ Global-/Static-Objects (LiteHTML)
+// C++ Konstruktoren
 extern void (*__init_array_start[])(void) __attribute__((weak));
 extern void (*__init_array_end[])(void) __attribute__((weak));
 
@@ -37,9 +96,7 @@ __attribute__((used)) void init_cpp_ctors(void) {
         size_t count = (size_t)(__init_array_end - __init_array_start);
         if (count > 0 && count < 4096) {
             for (size_t i = 0; i < count; i++) {
-                if (__init_array_start[i]) {
-                    __init_array_start[i]();
-                }
+                if (__init_array_start[i]) __init_array_start[i]();
             }
         }
     }
@@ -52,11 +109,7 @@ static char g_cmdline_buf[1024];
 static char *g_cmd_argv[64];
 
 static int prepare_cmdline_args(void) {
-    int bytes = velo_read_file("/VeloOS/System32/CMDLINE.DAT", g_cmdline_buf, sizeof(g_cmdline_buf) - 1);
-    if (bytes <= 0) {
-        bytes = velo_read_file("/CMDLINE.DAT", g_cmdline_buf, sizeof(g_cmdline_buf) - 1);
-    }
-
+    int bytes = velo_read_file("/tmp/cmdline.dat", g_cmdline_buf, sizeof(g_cmdline_buf) - 1);
     if (bytes <= 0) {
         g_cmd_argv[0] = "app";
         g_cmd_argv[1] = NULL;
@@ -94,6 +147,8 @@ static int prepare_cmdline_args(void) {
 // ====================================================
 void __libc_entry(void) {
     g_stdout_ram_pos = 0;
+    for (int i = 0; i < MAX_OPEN_FILES; i++) g_file_pool[i].fd = -1;
+
     init_cpp_ctors();
     int argc = prepare_cmdline_args();
     int exit_code = main(argc, g_cmd_argv);
@@ -102,19 +157,134 @@ void __libc_entry(void) {
 
 __attribute__((naked)) void _start(void) {
     __asm__ volatile(
-        "movw $0x1B, %ax\n\t"     // USER_DS (0x18 | 3) in DS & ES laden
+        "movw $0x1B, %ax\n\t"
         "movw %ax, %ds\n\t"
         "movw %ax, %es\n\t"
         "xorq %rbp, %rbp\n\t"
-        "andq $-16, %rsp\n\t"     // 16-Byte Stack Alignment fuer x86-64 ABI
-        "call __libc_entry\n\t"   // Initialisieren und main(argc, argv) aufrufen
+        "andq $-16, %rsp\n\t"
+        "call __libc_entry\n\t"
         "1: pause; jmp 1b\n\t"
     );
 }
 
 // ====================================================
-// UNIVERSELLE TEXTBOX- & CURSOR-STEUERUNG
+// MODERNE UI WIDGETS & KONTROLLEN (TEXTBOX, BUTTONS)
 // ====================================================
+
+/*
+ * Zeichnet ein modernes, responsives Textfeld mit sofort erkennbarem Fokus!
+ * - Bei Fokus: Strahlender Neon-Cyan-Rahmen, dunkler Hintergrund und vertikaler Cursor '|'
+ * - Inaktiv: Dezenter Rahmen, Platzhaltertext
+ */
+void velo_ui_draw_textbox(int win_id, int x, int y, int w, int h, 
+                          const char *text, int cursor_pos, 
+                          int is_focused, int is_password, const char *placeholder) {
+    if (w <= 0 || h <= 0) return;
+
+    UINT32 bg_col     = is_focused ? 0x00060E18 : 0x000F172A;
+    UINT32 border_col = is_focused ? 0x0038BDF8 : 0x00334155;
+    UINT32 glow_col   = is_focused ? 0x000284C7 : 0x001E293B;
+
+    // 1. Hintergrund & Rahmen mit Glow-Effekt
+    velo_draw_gradient(win_id, x, y, w, h, bg_col, bg_col);
+    velo_draw_rect_col(win_id, x, y, w, 1, border_col);
+    velo_draw_rect_col(win_id, x, y + h - 1, w, 1, border_col);
+    velo_draw_rect_col(win_id, x, y, 1, h, border_col);
+    velo_draw_rect_col(win_id, x + w - 1, y, 1, h, border_col);
+
+    // Innerer Akzentrand bei aktivem Fokus
+    if (is_focused) {
+        velo_draw_rect_col(win_id, x + 1, y + 1, w - 2, 1, glow_col);
+        velo_draw_rect_col(win_id, x + 1, y + h - 2, w - 2, 1, glow_col);
+    }
+
+    int text_x = x + 10;
+    int text_y = y + (h - 16) / 2;
+
+    // 2. Platzhalter oder Inhalt
+    int len = text ? (int)strlen(text) : 0;
+
+    if (len == 0 && placeholder && !is_focused) {
+        velo_draw_text_col(win_id, placeholder, text_x, text_y, 0x0064748B);
+    } else if (text) {
+        char display_buf[128];
+        int dlen = 0;
+
+        if (is_password) {
+            while (text[dlen] && dlen < 127) {
+                display_buf[dlen] = '*';
+                dlen++;
+            }
+            display_buf[dlen] = '\0';
+        } else {
+            strncpy(display_buf, text, 127);
+            display_buf[127] = '\0';
+            dlen = (int)strlen(display_buf);
+        }
+
+        velo_draw_text_col(win_id, display_buf, text_x, text_y, is_focused ? 0x00FFFFFF : 0x00E2E8F0);
+
+        // 3. Echter vertikaler Cursor bei Fokus
+        if (is_focused) {
+            int cpos = cursor_pos;
+            if (cpos < 0) cpos = 0;
+            if (cpos > dlen) cpos = dlen;
+
+            int cursor_pixel_x = text_x + (cpos * 8);
+            if (cursor_pixel_x < x + w - 6) {
+                velo_draw_rect_col(win_id, cursor_pixel_x, text_y - 1, 2, 18, 0x0038BDF8);
+            }
+        }
+    }
+}
+
+/* Moderner Button mit Farbverlauf, Glanzeffekt und zentriertem Label */
+void velo_ui_draw_button(int win_id, int x, int y, int w, int h, const char *label, int is_primary, int is_hovered) {
+    UINT32 top_col, bot_col, border_col;
+
+    if (is_primary) {
+        top_col    = is_hovered ? 0x000284C7 : 0x000369A1;
+        bot_col    = is_hovered ? 0x000369A1 : 0x00075985;
+        border_col = 0x0038BDF8;
+    } else {
+        top_col    = is_hovered ? 0x00334155 : 0x001E293B;
+        bot_col    = is_hovered ? 0x001E293B : 0x000F172A;
+        border_col = is_hovered ? 0x0064748B : 0x00334155;
+    }
+
+    velo_draw_gradient(win_id, x, y, w, h, top_col, bot_col);
+    velo_draw_rect_col(win_id, x, y, w, 1, border_col);
+    velo_draw_rect_col(win_id, x, y + h - 1, w, 1, border_col);
+    velo_draw_rect_col(win_id, x, y, 1, h, border_col);
+    velo_draw_rect_col(win_id, x + w - 1, y, 1, h, border_col);
+
+    if (label) {
+        int tlen = (int)strlen(label);
+        int tx = x + (w - tlen * 8) / 2;
+        int ty = y + (h - 16) / 2;
+        velo_draw_text_col(win_id, label, tx, ty, 0x00FFFFFF);
+    }
+}
+
+/* Moderner Radio-Button */
+void velo_ui_draw_radio(int win_id, int x, int y, const char *label, int is_selected) {
+    UINT32 box_bg     = is_selected ? 0x000B1320 : 0x000F172A;
+    UINT32 border_col = is_selected ? 0x0038BDF8 : 0x00334155;
+
+    velo_draw_gradient(win_id, x, y, 18, 18, box_bg, box_bg);
+    velo_draw_rect_col(win_id, x, y, 18, 1, border_col);
+    velo_draw_rect_col(win_id, x, y + 17, 18, 1, border_col);
+    velo_draw_rect_col(win_id, x, y, 1, 18, border_col);
+    velo_draw_rect_col(win_id, x + 17, y, 1, 18, border_col);
+
+    if (is_selected) {
+        velo_draw_gradient(win_id, x + 4, y + 4, 10, 10, 0x0038BDF8, 0x000284C7);
+    }
+    if (label) {
+        velo_draw_text_col(win_id, label, x + 26, y + 1, is_selected ? 0x00FFFFFF : 0x0094A3B8);
+    }
+}
+
 int velo_ui_textbox_handle_key(char *text, int max_len, int *cursor_pos, char key) {
     if (!text || !cursor_pos || max_len <= 1) return 0;
     int len = (int)strlen(text);
@@ -173,10 +343,120 @@ int velo_poll_event(int win, velo_event_t *ev) {
 }
 
 // ====================================================
-// CTYPE ERGÄNZUNGEN
+// STANDARD POSIX DATEI-OPERATIONEN (FOPEN, FREAD, ETC.)
 // ====================================================
-int isprint(int c) {
-    return (c >= 32 && c <= 126);
+void* fopen(const char *filename, const char *mode) {
+    if (!filename || !mode) return NULL;
+    int slot = -1;
+    for (int i = 0; i < MAX_OPEN_FILES; i++) {
+        if (g_file_pool[i].fd == -1) { slot = i; break; }
+    }
+    if (slot == -1) return NULL;
+
+    VeloFile *f = &g_file_pool[slot];
+    strncpy(f->path, filename, 127);
+    f->path[127] = '\0';
+    f->offset = 0;
+    f->is_eof = 0;
+    f->fd = slot + 10;
+
+    if (strchr(mode, 'w')) {
+        f->mode = 2;
+        f->size = 0;
+        char empty = '\0';
+        velo_write_file(f->path, &empty, 0);
+    } else if (strchr(mode, 'a')) {
+        f->mode = 3;
+        static char tmp[4096];
+        int s = velo_read_file(f->path, tmp, sizeof(tmp));
+        f->size = (s > 0) ? s : 0;
+        f->offset = f->size;
+    } else {
+        f->mode = 1;
+        static char tmp[4096];
+        int s = velo_read_file(f->path, tmp, sizeof(tmp));
+        f->size = (s > 0) ? s : 0;
+    }
+
+    return (void*)f;
+}
+
+int fclose(void *stream) {
+    if (!stream) return -1;
+    if (stream == stdout || stream == stderr || stream == stdin) return 0;
+    VeloFile *f = (VeloFile*)stream;
+    f->fd = -1;
+    return 0;
+}
+
+size_t fread(void *ptr, size_t size, size_t nmemb, void *stream) {
+    if (!ptr || size == 0 || nmemb == 0 || !stream) return 0;
+    VeloFile *f = (VeloFile*)stream;
+    size_t total = size * nmemb;
+
+    static char file_buf[65536];
+    int n = velo_read_file(f->path, file_buf, sizeof(file_buf));
+    if (n <= 0 || f->offset >= (UINT32)n) {
+        f->is_eof = 1;
+        return 0;
+    }
+
+    size_t avail = (size_t)n - f->offset;
+    size_t to_copy = total < avail ? total : avail;
+    memcpy(ptr, file_buf + f->offset, to_copy);
+    f->offset += (UINT32)to_copy;
+
+    if (f->offset >= (UINT32)n) f->is_eof = 1;
+    return to_copy / size;
+}
+
+size_t fwrite(const void *ptr, size_t size, size_t nmemb, void *stream) {
+    if (!ptr || size == 0 || nmemb == 0) return 0;
+    size_t total = size * nmemb;
+
+    if (stream == stdout || stream == stderr) {
+        if (g_stdout_ram_pos + total < sizeof(g_stdout_ram_buf) - 1) {
+            memcpy(g_stdout_ram_buf + g_stdout_ram_pos, ptr, total);
+            g_stdout_ram_pos += total;
+            g_stdout_ram_buf[g_stdout_ram_pos] = '\0';
+        }
+        return total;
+    }
+
+    VeloFile *f = (VeloFile*)stream;
+    velo_write_file(f->path, ptr, (UINT32)total);
+    f->offset += (UINT32)total;
+    return nmemb;
+}
+
+int fseek(void *stream, long offset, int whence) {
+    if (!stream) return -1;
+    VeloFile *f = (VeloFile*)stream;
+    if (whence == 0) f->offset = (UINT32)offset;
+    else if (whence == 1) f->offset += (UINT32)offset;
+    else if (whence == 2) f->offset = f->size + (UINT32)offset;
+    f->is_eof = 0;
+    return 0;
+}
+
+long ftell(void *stream) {
+    if (!stream) return -1;
+    VeloFile *f = (VeloFile*)stream;
+    return (long)f->offset;
+}
+
+void rewind(void *stream) {
+    fseek(stream, 0, 0);
+}
+
+int feof(void *stream) {
+    if (!stream) return 1;
+    VeloFile *f = (VeloFile*)stream;
+    return f->is_eof;
+}
+
+int remove(const char *filename) {
+    return velo_delete_file(filename);
 }
 
 // ====================================================
@@ -202,18 +482,30 @@ char *strncpy(char *dest, const char *src, size_t n) {
     return dest;
 }
 
+char *strdup(const char *s) {
+    if (!s) return NULL;
+    size_t len = strlen(s);
+    char *res = (char*)malloc(len + 1);
+    if (res) memcpy(res, s, len + 1);
+    return res;
+}
+
+char *strndup(const char *s, size_t n) {
+    if (!s) return NULL;
+    size_t len = 0;
+    while (len < n && s[len]) len++;
+    char *res = (char*)malloc(len + 1);
+    if (res) {
+        memcpy(res, s, len);
+        res[len] = '\0';
+    }
+    return res;
+}
+
 char *strcat(char *dest, const char *src) {
     size_t dlen = strlen(dest);
     size_t i = 0;
     while (src && src[i]) { dest[dlen + i] = src[i]; i++; }
-    dest[dlen + i] = '\0';
-    return dest;
-}
-
-char *strncat(char *dest, const char *src, size_t n) {
-    size_t dlen = strlen(dest);
-    size_t i = 0;
-    while (i < n && src && src[i]) { dest[dlen + i] = src[i]; i++; }
     dest[dlen + i] = '\0';
     return dest;
 }
@@ -343,7 +635,7 @@ int memcmp(const void *s1, const void *s2, size_t n) {
 }
 
 // ====================================================
-// HEAP ALLOKATOR
+// HEAP ALLOKATOR MIT BLOCK-COALESCING
 // ====================================================
 typedef struct block_header {
     size_t size;
@@ -496,30 +788,8 @@ int rand(void) {
 void srand(unsigned int seed) { g_next_rand = seed; }
 
 // ====================================================
-// PRINTF & SCHNELLER RAM-PUFFER
+// PRINTF & FORMATIERUNG
 // ====================================================
-static void append_stdout(const char *buf, size_t len) {
-    if (!buf || len == 0) return;
-    if (g_stdout_ram_pos + len < sizeof(g_stdout_ram_buf) - 1) {
-        memcpy(g_stdout_ram_buf + g_stdout_ram_pos, buf, len);
-        g_stdout_ram_pos += len;
-        g_stdout_ram_buf[g_stdout_ram_pos] = '\0';
-    }
-}
-
-int puts(const char *s) {
-    if (!s) return 0;
-    append_stdout(s, strlen(s));
-    append_stdout("\n", 1);
-    return 1;
-}
-
-int putchar(int c) {
-    char ch = (char)c;
-    append_stdout(&ch, 1);
-    return c;
-}
-
 int vsnprintf(char *str, size_t size, const char *format, va_list ap) {
     if (!str || size == 0) return 0;
     size_t pos = 0;
@@ -632,73 +902,28 @@ int printf(const char *format, ...) {
     int res = vsnprintf(buf, sizeof(buf), format, ap);
     va_end(ap);
     if (res > 0) {
-        append_stdout(buf, (size_t)res);
+        fwrite(buf, 1, res, stdout);
     }
     return res;
 }
 
-int vprintf(const char *format, va_list ap) {
-    char buf[4096];
-    int res = vsnprintf(buf, sizeof(buf), format, ap);
-    if (res > 0) {
-        append_stdout(buf, (size_t)res);
-    }
-    return res;
+int puts(const char *s) {
+    if (!s) return 0;
+    size_t len = strlen(s);
+    fwrite(s, 1, len, stdout);
+    fwrite("\n", 1, 1, stdout);
+    return 1;
 }
 
-int fprintf(void *stream, const char *format, ...) {
-    (void)stream;
-    va_list ap;
-    va_start(ap, format);
-    char buf[4096];
-    int res = vsnprintf(buf, sizeof(buf), format, ap);
-    va_end(ap);
-    if (res > 0) {
-        append_stdout(buf, (size_t)res);
-    }
-    return res;
+int putchar(int c) {
+    char ch = (char)c;
+    fwrite(&ch, 1, 1, stdout);
+    return c;
 }
 
-int vfprintf(void *stream, const char *format, va_list ap) {
-    (void)stream;
-    char buf[4096];
-    int res = vsnprintf(buf, sizeof(buf), format, ap);
-    if (res > 0) {
-        append_stdout(buf, (size_t)res);
-    }
-    return res;
-}
-
-int fputs(const char *s, void *stream) {
-    (void)stream;
-    return puts(s);
-}
-
-size_t fwrite(const void *ptr, size_t size, size_t nmemb, void *stream) {
-    (void)stream;
-    size_t total = size * nmemb;
-    append_stdout((const char*)ptr, total);
-    return total;
-}
-
-int fflush(void *stream) {
-    (void)stream;
-    flush_stdout_to_disk();
-    return 0;
-}
-
-void abort(void) {
-    exit(1);
-}
-
+void abort(void) { exit(1); }
 void __assert_fail(const char *assertion, const char *file, unsigned int line, const char *function) {
     (void)assertion; (void)file; (void)line; (void)function;
     exit(1);
 }
-
-void __stack_chk_fail(void) {
-    exit(1);
-}
-
-int _stricmp(const char *s1, const char *s2) { return strcasecmp(s1, s2); }
-int _strnicmp(const char *s1, const char *s2, size_t n) { return strncasecmp(s1, s2, n); }
+void __stack_chk_fail(void) { exit(1); }

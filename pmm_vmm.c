@@ -133,16 +133,21 @@ UINT64 pmm_get_free_memory_bytes(void) {
 UINT64* vmm_create_address_space(void) {
     UINT64 *pml4 = (UINT64*)pmm_alloc_frame();
     if (!pml4) return NULL;
+    __builtin_memset(pml4, 0, PAGE_SIZE);
 
     UINT64 *k_pml4 = (UINT64*)(UINTN)g_kernel_cr3;
     
-    // Kernel-Space (Higher Half) kopieren
+    // 1. Kernel-Space (Higher Half, 256 bis 511) kopieren
     for (int i = 256; i < 512; i++) {
         pml4[i] = k_pml4[i];
     }
     
-    // Untere 512 GB (inklusive Framebuffer und AHCI MMIO) identitätsmappen
-    pml4[0] = k_pml4[0];
+    // 2. Untere 512 GB für Userland mit PAGE_USER freischalten!
+    pml4[0] = k_pml4[0] | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
+
+    // 3. WICHTIG: Sign-Extension Schutz! 
+    // Spiegelt 0xFFFFFFFF80000000 auf 0x0000000080000000 (verhindert Page Faults!)
+    pml4[511] = pml4[0];
 
     return pml4;
 }
@@ -153,29 +158,41 @@ int vmm_map_page(UINT64 *pml4, UINT64 virt_addr, UINT64 phys_addr, UINT64 flags)
     UINT64 pd_idx   = (virt_addr >> 21) & 0x1FF;
     UINT64 pt_idx   = (virt_addr >> 12) & 0x1FF;
 
-    if (!(pml4[pml4_idx] & PAGE_PRESENT)) {
-        void *frame = pmm_alloc_frame();
-        if (!frame) return 0;
-        pml4[pml4_idx] = ((UINT64)(UINTN)frame) | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
+    // Auf JEDER Ebene das PAGE_USER-Bit erzwingen!
+    if (flags & PAGE_USER) {
+        pml4[pml4_idx] |= PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
+    } else {
+        if (!(pml4[pml4_idx] & PAGE_PRESENT)) {
+            void *frame = pmm_alloc_frame();
+            if (!frame) return 0;
+            pml4[pml4_idx] = ((UINT64)(UINTN)frame) | PAGE_PRESENT | PAGE_WRITABLE;
+        }
     }
     UINT64 *pdpt = (UINT64*)(UINTN)(pml4[pml4_idx] & 0x000FFFFFFFFFF000ULL);
 
-    if (!(pdpt[pdpt_idx] & PAGE_PRESENT)) {
-        void *frame = pmm_alloc_frame();
-        if (!frame) return 0;
-        pdpt[pdpt_idx] = ((UINT64)(UINTN)frame) | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
+    if (flags & PAGE_USER) {
+        pdpt[pdpt_idx] |= PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
+    } else {
+        if (!(pdpt[pdpt_idx] & PAGE_PRESENT)) {
+            void *frame = pmm_alloc_frame();
+            if (!frame) return 0;
+            pdpt[pdpt_idx] = ((UINT64)(UINTN)frame) | PAGE_PRESENT | PAGE_WRITABLE;
+        }
     }
     UINT64 *pd = (UINT64*)(UINTN)(pdpt[pdpt_idx] & 0x000FFFFFFFFFF000ULL);
 
-    if (!(pd[pd_idx] & PAGE_PRESENT)) {
-        void *frame = pmm_alloc_frame();
-        if (!frame) return 0;
-        pd[pd_idx] = ((UINT64)(UINTN)frame) | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
+    if (flags & PAGE_USER) {
+        pd[pd_idx] |= PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
+    } else {
+        if (!(pd[pd_idx] & PAGE_PRESENT)) {
+            void *frame = pmm_alloc_frame();
+            if (!frame) return 0;
+            pd[pd_idx] = ((UINT64)(UINTN)frame) | PAGE_PRESENT | PAGE_WRITABLE;
+        }
     }
     UINT64 *pt = (UINT64*)(UINTN)(pd[pd_idx] & 0x000FFFFFFFFFF000ULL);
 
     pt[pt_idx] = (phys_addr & 0x000FFFFFFFFFF000ULL) | flags | PAGE_PRESENT;
-    
     __asm__ volatile("invlpg (%0)" : : "r"(virt_addr) : "memory");
     return 1;
 }

@@ -1,10 +1,12 @@
-ENTRY(kernel_main)
+ENTRY(_start_kernel)
 
 SECTIONS
 {
-    . = 0x00200000;
+    . = 0x100000;
 
     .text : ALIGN(4K) {
+        /* BUGFIX 2: Zwinge die Assembler-Einstiegs-Sektion auf das ALLERERSTE Byte bei 1MB */
+        *(.text.entry) 
         *(.text*)
     }
 

@@ -241,28 +241,23 @@ static int sata_transfer(HBA_PORT *port,
                          UINT32 sector_count,
                          void *buf,
                          int write) {
+    // Zeiger bereinigen (Sign-Extension entfernen!)
+    port = (HBA_PORT*)((uintptr_t)port & 0x00000000FFFFFFFFULL);
+
     if (!port || !buf || sector_count == 0 || sector_count > AHCI_MAX_SECTORS) {
         return 0;
     }
 
-    UINT64 rflags = 0;
-    __asm__ volatile("pushfq; popq %0; cli" : "=r"(rflags) :: "memory");
-
-    if (!(port->cmd & PORT_CMD_ST)) {
-        start_cmd(port);
-    }
-
     int mem_slot = get_mem_slot_from_port(port);
-    if (mem_slot < 0) {
-        if (rflags & 0x200) __asm__ volatile("sti");
-        return 0;
+    if (mem_slot < 0) return 0;
+
+    for (int wait = 0; wait < 2000; wait++) {
+        if ((port->tfd & 0x88) == 0) break;
+        io_wait();
     }
 
     int slot = find_cmd_slot(port);
-    if (slot < 0) {
-        if (rflags & 0x200) __asm__ volatile("sti");
-        return 0;
-    }
+    if (slot < 0) return 0;
 
     HBA_CMD_HEADER *cmd_header = &g_cmd_lists[mem_slot][slot];
     HBA_CMD_TABLE *cmd_table = &g_cmd_tables[mem_slot][slot];
@@ -279,28 +274,28 @@ static int sata_transfer(HBA_PORT *port,
     cmd_header->ctba = ctba_low;
     cmd_header->ctbau = ctba_high;
 
-    UINT64 buffer_addr = (UINT64)(UINTN)buf;
     UINT32 buf_low, buf_high;
-    split_u64(buffer_addr, &buf_low, &buf_high);
+    split_u64((UINT64)(UINTN)buf, &buf_low, &buf_high);
 
     cmd_table->prdt_entry[0].dba = buf_low;
     cmd_table->prdt_entry[0].dbau = buf_high;
-    cmd_table->prdt_entry[0].dbc = (sector_count * 512U) - 1U;
+    cmd_table->prdt_entry[0].dbc = (sector_count * 512) - 1;
     cmd_table->prdt_entry[0].i = 1;
 
     FIS_REG_H2D *fis = (FIS_REG_H2D *)(UINTN)&cmd_table->cfis[0];
     fis->fis_type = FIS_TYPE_REG_H2D;
-    fis->pmport = 0;
     fis->c = 1;
     fis->command = write ? ATA_CMD_WRITE_DMA_EXT : ATA_CMD_READ_DMA_EXT;
-    fis->device = 0x40;
 
     fis->lba0 = (UINT8)(start_lba_low & 0xFF);
     fis->lba1 = (UINT8)((start_lba_low >> 8) & 0xFF);
     fis->lba2 = (UINT8)((start_lba_low >> 16) & 0xFF);
+    fis->device = 1 << 6; // LBA-Modus
+
     fis->lba3 = (UINT8)((start_lba_low >> 24) & 0xFF);
     fis->lba4 = (UINT8)(start_lba_high & 0xFF);
     fis->lba5 = (UINT8)((start_lba_high >> 8) & 0xFF);
+
     fis->countl = (UINT8)(sector_count & 0xFF);
     fis->counth = (UINT8)((sector_count >> 8) & 0xFF);
 
@@ -308,23 +303,20 @@ static int sata_transfer(HBA_PORT *port,
     UINT32 slot_mask = 1U << slot;
     port->ci = slot_mask;
 
-    int success = 0;
     for (UINT32 i = 0; i < AHCI_TIMEOUT; i++) {
         if (port->is & PORT_IS_TFES) {
             port->ci &= ~slot_mask;
-            success = 0;
-            break;
+            return 0;
         }
-        if (!(port->ci & slot_mask)) {
-            success = (port->is & PORT_IS_TFES) ? 0 : 1;
-            break;
-        }
+        if (!(port->ci & slot_mask)) break;
         io_wait();
     }
 
-    port->ci &= ~slot_mask;
-    if (rflags & 0x200) __asm__ volatile("sti");
-    return success;
+    if (port->ci & slot_mask) {
+        port->ci &= ~slot_mask;
+        return 0;
+    }
+    return 1;
 }
 
 int read_sata_sector(void *port,
@@ -332,8 +324,10 @@ int read_sata_sector(void *port,
                      UINT32 start_lba_high,
                      UINT32 sector_count,
                      void *buf) {
+    port = (void*)((uintptr_t)port & 0x00000000FFFFFFFFULL);
+
     for (int i = 0; i < g_port_count; i++) {
-        if (g_ports[i].port_addr == port) {
+        if (((uintptr_t)g_ports[i].port_addr & 0xFFFFFFFFULL) == (uintptr_t)port) {
             if (g_ports[i].is_nvme) {
                 return nvme_read_sector(port, start_lba_low, start_lba_high, sector_count, buf);
             } else {
@@ -349,8 +343,10 @@ int write_sata_sector(void *port,
                       UINT32 start_lba_high,
                       UINT32 sector_count,
                       void *buf) {
+    port = (void*)((uintptr_t)port & 0x00000000FFFFFFFFULL);
+
     for (int i = 0; i < g_port_count; i++) {
-        if (g_ports[i].port_addr == port) {
+        if (((uintptr_t)g_ports[i].port_addr & 0xFFFFFFFFULL) == (uintptr_t)port) {
             if (g_ports[i].is_nvme) {
                 return nvme_write_sector(port, start_lba_low, start_lba_high, sector_count, buf);
             } else {
@@ -586,11 +582,13 @@ void init_ahci(UINTN abar_address) {
 }
 
 void* ahci_get_primary_port(void) {
-    if (g_primary_port) return g_primary_port;
+    if (g_primary_port) return (void*)((uintptr_t)g_primary_port & 0x00000000FFFFFFFFULL);
     for (int i = 0; i < g_port_count; i++) {
-        if (g_ports[i].active && !g_ports[i].is_hidden) return g_ports[i].port_addr;
+        if (g_ports[i].active && !g_ports[i].is_hidden) {
+            return (void*)((uintptr_t)g_ports[i].port_addr & 0x00000000FFFFFFFFULL);
+        }
     }
-    return g_boot_port;
+    return (void*)((uintptr_t)g_boot_port & 0x00000000FFFFFFFFULL);
 }
 
 void ahci_set_primary_port(void *port) {
